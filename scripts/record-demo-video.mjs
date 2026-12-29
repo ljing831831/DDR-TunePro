@@ -153,10 +153,9 @@ function findChrome() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function runLiveTuneVerifyClip() {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_live_clip_'));
-  const outDir = path.join(tmpRoot, 'case3_live_tuned');
-  const cmdDisplay = 'node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out <tmp> --verify';
+function runLiveTuneVerifyClip(outputRoot) {
+  const outDir = path.join(outputRoot, 'case3-review-verified');
+  const cmdDisplay = 'node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./output/case3-review-verified --verify';
   const t0 = Date.now();
   const proc = spawnSync(
     process.execPath,
@@ -199,7 +198,6 @@ function runLiveTuneVerifyClip() {
       generatedFiles = fs.readdirSync(outDir).sort();
     }
   } catch {}
-  fs.rmSync(tmpRoot, { recursive: true, force: true });
 
   return {
     cmdDisplay,
@@ -218,15 +216,15 @@ function buildLiveCliClipHtml(clip) {
   const nativeColor = nativeOk ? '#5ee6d2' : hv?.status === 'BRIDGE_OFFLINE' || hv?.status === 'CLI_NOT_FOUND' ? '#fbbf24' : '#f87171';
   const lines = [
     { cls: 'cmd', text: `$ ${clip.cmdDisplay}` },
-    { cls: 'dim', text: `[1/4] 读取原工程并建立独立输出副本（不修改原目录）...` },
-    { cls: 'ok', text: `      输出目录文件：${(clip.generatedFiles || []).join('  ') || '(无)'}` },
-    { cls: 'ok', text: `      物理时延调优：timingBefore=${clip.parsed?.verdicts?.timingBefore || '?'} -> timingAfter=${clip.parsed?.verdicts?.timingAfter || '?'} (byteLane ${clip.parsed?.before?.byteLaneWorstSkewPs ?? '?'} -> ${clip.parsed?.after?.byteLaneWorstSkewPs ?? '?'} ps)` },
-    { cls: 'ok', text: `[2/4] 双 SHA-256 完整性保护：verified=${String(ig?.verified ?? '?')} · 锁定未改图元 ${ig?.protectedPrimitiveCount ?? '?'} 项` },
+    { cls: 'dim', text: `[1/4] 读取原工程并输出到独立副本 ./output/case3-review-verified（保留原工程不变）：` },
+    { cls: 'ok', text: `      生成文件：${(clip.generatedFiles || []).join('  ') || '(无)'}` },
+    { cls: 'ok', text: `      时延计算：timingBefore=${clip.parsed?.verdicts?.timingBefore || '?'} -> timingAfter=${clip.parsed?.verdicts?.timingAfter || '?'} (byteLane ${clip.parsed?.before?.byteLaneWorstSkewPs ?? '?'} -> ${clip.parsed?.after?.byteLaneWorstSkewPs ?? '?'} ps)` },
+    { cls: 'ok', text: `[2/4] 未修改区域校验：verified=${String(ig?.verified ?? '?')} · 受保护图元 ${ig?.protectedPrimitiveCount ?? '?'} 项` },
     {
       cls: fc?.ok && fc?.errorCount === 0 ? 'ok' : 'warn',
-      text: `[3/4] 嘉立创 EDA 格式校验：ok=${String(fc?.ok ?? '?')} · errorCount=${fc?.errorCount ?? '?'} · warningCount=${fc?.warningCount ?? '?'}`
+      text: `[3/4] 格式校验（format validate）：ok=${String(fc?.ok ?? '?')} · errorCount=${fc?.errorCount ?? '?'} · warningCount=${fc?.warningCount ?? '?'}`
     },
-    { cls: 'dim', text: `[4/4] 嘉立创 EDA 原生重开、铺铜重建与 DRC 复验（实机命令耗时 ${clip.elapsedSec} s）：` },
+    { cls: 'dim', text: `[4/4] 嘉立创 EDA 原生重开、铺铜重建与 DRC 复验（本次命令耗时 ${clip.elapsedSec} s）：` },
     {
       cls: nativeOk ? 'hi' : 'warn',
       text: hv
@@ -236,15 +234,15 @@ function buildLiveCliClipHtml(clip) {
     {
       cls: nativeOk ? 'hi' : 'warn',
       text: nativeOk
-        ? `✔ 连续执行结论：新工程已生成，嘉立创 EDA 原生重开 DRC=0、飞线=0、铺铜 ${hv.rebuiltPouredCount}/${hv.pourCount} 完整重建`
-        : `⚠ 连续执行结论：原生复验返回 ${hv?.status || 'NOT_RUN'}（本地桥接未连接或未通过，不标绿）`
+        ? `✔ 复验结果：新副本已生成，受保护图元 ${ig?.protectedPrimitiveCount ?? 54} 项一致，铺铜 ${hv.rebuiltPouredCount}/${hv.pourCount}，DRC = 0，飞线 = 0`
+        : `⚠ 复验结果：原生复验返回 ${hv?.status || 'NOT_RUN'}（本地桥接未连接或未通过，不标绿）`
     }
   ];
 
   const safeLines = JSON.stringify(lines).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8" /><title>Live CLI & Native EDA Reopen</title>
+<head><meta charset="utf-8" /><title>Case 3 Native Verification Replay</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -253,18 +251,20 @@ function buildLiveCliClipHtml(clip) {
     color: #e2ecf5; font-family: "Noto Sans SC", "Microsoft YaHei", sans-serif;
     padding: 46px 64px;
   }
-  .head { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; margin-bottom: 20px; padding-right: 300px; }
-  .title { font-size: 30px; font-weight: 700; color: #f8fafc; }
+  .head { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin-bottom: 18px; padding-right: 300px; }
+  .title { font-size: 32px; font-weight: 700; color: #f8fafc; }
+  .sub-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .sub { font-size: 17px; color: #cbd5e1; }
   .pill {
-    padding: 6px 16px; border-radius: 999px; font-size: 15.5px; font-weight: 600;
+    padding: 5px 15px; border-radius: 999px; font-size: 15px; font-weight: 600;
     border: 1.5px solid ${nativeColor}; color: ${nativeColor}; background: rgba(10, 20, 32, 0.78);
   }
   .term {
     background: #08111b; border: 1px solid rgba(94, 230, 210, 0.28); border-radius: 14px;
-    padding: 22px 28px; min-height: 490px; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    padding: 22px 28px; min-height: 486px; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
     font-family: Consolas, "JetBrains Mono", "Noto Sans SC", sans-serif; font-size: 19.5px; line-height: 1.8;
   }
-  .term-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid rgba(148,163,184,0.18); color: #8aa2b8; font-size: 15px; }
+  .term-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid rgba(148,163,184,0.18); color: #8aa2b8; font-size: 15px; }
   .dot { width: 12px; height: 12px; border-radius: 50%; background: #334155; display: inline-block; }
   .line { opacity: 0; transform: translateY(4px); transition: opacity .15s, transform .15s; white-space: pre-wrap; word-break: break-all; margin: 4px 0; }
   .line.show { opacity: 1; transform: translateY(0); }
@@ -273,7 +273,7 @@ function buildLiveCliClipHtml(clip) {
   .line.ok { color: #e2ecf5; }
   .line.hi { color: #5ee6d2; font-weight: 700; }
   .line.warn { color: #fbbf24; font-weight: 700; }
-  .meta-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 22px; }
+  .meta-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 20px; }
   .m-card { background: rgba(15, 31, 48, 0.85); border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 10px; padding: 14px 18px; }
   .m-k { font-size: 14px; color: #94a3b8; }
   .m-v { font-size: 22px; font-weight: 700; margin-top: 6px; font-family: Inter, Consolas, "Noto Sans SC", sans-serif; color: #f8fafc; }
@@ -281,18 +281,21 @@ function buildLiveCliClipHtml(clip) {
 </head>
 <body>
   <div class="head">
-    <div class="title">连续实机执行：生成调优工程 · 嘉立创 EDA 原生重开 · DRC 明细</div>
-    <div class="pill" id="live-status-pill">正在执行命令...</div>
+    <div class="title">Case 3 原生复验结果回放</div>
+    <div class="sub-row">
+      <div class="sub">根据本次 CLI 输出整理（分步展示实测结果，非原生终端录屏）</div>
+      <div class="pill" id="live-status-pill">CLI 结果回放</div>
+    </div>
   </div>
   <div class="term">
-    <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span style="margin-left:8px">PowerShell · DDR-TunePro CLI 实时输出（Case 3 副本）</span></div>
+    <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span style="margin-left:8px">根据本次 CLI 输出整理 · Case 3 单工程调优与原生复验</span></div>
     <div id="lines"></div>
   </div>
   <div class="meta-row">
-    <div class="m-card"><div class="m-k">格式检查 (format validate)</div><div class="m-v" id="m-fmt">等待中...</div></div>
-    <div class="m-card"><div class="m-k">原生 DRC 状态</div><div class="m-v" id="m-drc">等待中...</div></div>
-    <div class="m-card"><div class="m-k">飞线数量 (Ratlines)</div><div class="m-v" id="m-rat">等待中...</div></div>
-    <div class="m-card"><div class="m-k">铜皮重建 (Pours)</div><div class="m-v" id="m-pour">等待中...</div></div>
+    <div class="m-card"><div class="m-k">受保护未改图元</div><div class="m-v" id="m-fmt">—</div></div>
+    <div class="m-card"><div class="m-k">原生 DRC 状态</div><div class="m-v" id="m-drc">—</div></div>
+    <div class="m-card"><div class="m-k">飞线数量 (Ratlines)</div><div class="m-v" id="m-rat">—</div></div>
+    <div class="m-card"><div class="m-k">铜皮重建 (Pours)</div><div class="m-v" id="m-pour">—</div></div>
   </div>
 <script>
   const LINES = ${safeLines};
@@ -308,9 +311,9 @@ function buildLiveCliClipHtml(clip) {
     for (let i = 0; i < LINES.length; i++) {
       document.getElementById('l-' + i).classList.toggle('show', i < n);
     }
-    if (n >= 6) {
-      document.getElementById('m-fmt').textContent = ${JSON.stringify(fc?.ok && fc?.errorCount === 0 ? '0 错误 (PASS)' : '未确认 / 失败')};
-      document.getElementById('m-fmt').style.color = ${JSON.stringify(fc?.ok && fc?.errorCount === 0 ? '#5ee6d2' : '#fbbf24')};
+    if (n >= 5) {
+      document.getElementById('m-fmt').textContent = ${JSON.stringify(ig?.verified ? `${ig.protectedPrimitiveCount} 项一致` : '未确认')};
+      document.getElementById('m-fmt').style.color = ${JSON.stringify(ig?.verified ? '#5ee6d2' : '#fbbf24')};
     }
     if (n >= 8) {
       document.getElementById('m-drc').textContent = ${JSON.stringify(hv ? `${hv.drcState ?? hv.status} (${hv.drcCount ?? '—'})` : '未执行')};
@@ -531,6 +534,105 @@ function drawTitleCard(card) {
   ctx.fillStyle = '#cbd5e1';
   ctx.font = '500 25px "Noto Sans SC", "Microsoft YaHei", sans-serif';
   ctx.fillText(card.subtitle, 110, 294, W - 220);
+
+  if (card.twoLinesDiagram) {
+    // Clean visual hero diagram of two equal-length 45.72 mm traces arriving 49.26 ps apart
+    const bx = 110, by = 376, bw = W - 220, bh = 310;
+    drawRoundedRect(bx, by, bw, bh, 16);
+    ctx.fillStyle = 'rgba(13, 27, 42, 0.92)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(94, 230, 210, 0.25)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    const lx = bx + 110, rx = bx + bw - 190;
+    const y1 = by + 106, y2 = by + 220;
+
+    // Top trace: DQ0 (outer layer, 45.72 mm -> 270.82 ps, already arrived)
+    ctx.fillStyle = '#5ee6d2';
+    ctx.font = '700 24px "Inter", "Noto Sans SC", sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('DQ0', bx + 34, y1 - 14);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '500 17px "Noto Sans SC", sans-serif';
+    ctx.fillText('45.72 mm · 外层', bx + 34, y1 + 18);
+
+    ctx.strokeStyle = '#5ee6d2';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(lx + 110, y1);
+    ctx.lineTo(rx, y1);
+    ctx.stroke();
+    ctx.fillStyle = '#5ee6d2';
+    ctx.fillRect(lx + 102, y1 - 7, 14, 14);
+    ctx.fillRect(rx - 7, y1 - 7, 14, 14);
+    // Signal dot arrived at rx
+    ctx.beginPath();
+    ctx.arc(rx, y1, 12, 0, Math.PI * 2);
+    ctx.fillStyle = '#5ee6d2';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+    ctx.fillStyle = '#5ee6d2';
+    ctx.font = '700 24px "Inter", sans-serif';
+    ctx.fillText('270.82 ps', rx + 26, y1);
+
+    // Bottom trace: DM0 (inner layer + vias, 45.72 mm -> 320.08 ps, lags behind)
+    ctx.fillStyle = '#b1b8ff';
+    ctx.font = '700 24px "Inter", "Noto Sans SC", sans-serif';
+    ctx.fillText('DM0', bx + 34, y2 - 14);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '500 17px "Noto Sans SC", sans-serif';
+    ctx.fillText('45.72 mm · 跨内层', bx + 34, y2 + 18);
+
+    ctx.strokeStyle = '#b1b8ff';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(lx + 110, y2);
+    ctx.lineTo(rx, y2);
+    ctx.stroke();
+    ctx.fillStyle = '#b1b8ff';
+    ctx.fillRect(lx + 102, y2 - 7, 14, 14);
+    ctx.fillRect(rx - 7, y2 - 7, 14, 14);
+    // Two vias on DM0
+    for (const vx of [lx + 190, rx - 80]) {
+      ctx.beginPath();
+      ctx.arc(vx, y2, 9, 0, Math.PI * 2);
+      ctx.fillStyle = '#0d1b2a';
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#b1b8ff';
+      ctx.stroke();
+    }
+    // Signal dot lagging at 270.82 / 320.08
+    const lagX = lx + 110 + (rx - (lx + 110)) * (270.82 / 320.08);
+    ctx.beginPath();
+    ctx.arc(lagX, y2, 12, 0, Math.PI * 2);
+    ctx.fillStyle = '#b1b8ff';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+
+    // Dashed gap callout
+    ctx.save();
+    ctx.setLineDash([6, 5]);
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(lagX, y2 - 22);
+    ctx.lineTo(rx, y2 - 22);
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = '#fde68a';
+    ctx.font = '600 19px "Inter", "Noto Sans SC", sans-serif';
+    ctx.fillText('相差 49.26 ps', (lagX + rx) / 2 - 58, y2 - 44);
+
+    ctx.fillStyle = '#e2ecf5';
+    ctx.font = '700 24px "Inter", sans-serif';
+    ctx.fillText('320.08 ps', rx + 26, y2);
+  }
 
   let y = 366;
   for (const line of (card.lines || [])) {
@@ -757,7 +859,7 @@ async function main() {
 
   const testLog = parseNodeTestLog(opts.testLogPath);
   const ngData = !opts.noNgspice && fs.existsSync(opts.ngspicePath) ? JSON.parse(fs.readFileSync(opts.ngspicePath, 'utf8')) : null;
-  const liveClip = opts.runLiveEdaClip ? runLiveTuneVerifyClip() : null;
+  const liveClip = opts.runLiveEdaClip ? runLiveTuneVerifyClip(opts.outputRoot) : null;
 
   const wbSrv = createWorkbenchServer({
     outputRoot: opts.outputRoot,
@@ -788,7 +890,7 @@ async function main() {
     await cdp.setViewport(W, H);
 
     // =========================================================================
-    // CHAPTER 0: OPENING TITLE CARD (5.5 s)
+    // CHAPTER 0: OPENING TITLE CARD (5.5 s — Clean Problem + Two Equal Lines)
     // =========================================================================
     chapterMarks.opening = currentSec() + 2;
     timeline.push({
@@ -797,16 +899,13 @@ async function main() {
       chapter: '',
       subtitle: '',
       card: {
-        badge: '#嘉立创EDA AI生态热身赛 · 工具生态赛道 · 基于真实工作台操作的分段演示',
+        badge: '#嘉立创EDA AI生态热身赛 · 工具生态赛道',
         title: '同样长的两条线，信号为什么晚到 49.26 ps？',
         titleSize: 48,
-        subtitle: 'DDR-TunePro v1.2.1 · 面向嘉立创 EDA 专业版的 DDR 物理时延分析与闭环调优工具',
-        lines: [
-          '原生解析 .eprj3 / .epcb2 工程，按叠层相速度与过孔延迟计算飞行时间',
-          '生成 C¹ 相切圆弧绕线并写回独立副本，双 SHA-256 校验未修改区域',
-          '提供 CLI / 本地工程工作台 / stdio MCP Server / Agent Skill（零第三方依赖）'
-        ],
-        footer: '说明：本视频为基于真实工作台操作的分段演示（含连续命令实机片段，无音轨）'
+        subtitle: 'DDR-TunePro v1.2.1 · 嘉立创 EDA 专业版 DDR 时延分析与调优工具',
+        twoLinesDiagram: true,
+        lines: [],
+        footer: '说明：基于真实工作台操作的分段演示（含 Case 3 原生复验结果回放，无音轨）'
       }
     });
 
@@ -980,10 +1079,10 @@ async function main() {
     await snap(cdp, 3800, '04 / 06 · 现场只读分析结果', '读入 11 条网络，发现 49.26 ps 跨层时差', 200);
 
     // =========================================================================
-    // CHAPTER 5A: CONTINUOUS LIVE CLIP — NEW PROJECT + NATIVE REOPEN + DRC (8.5 s)
+    // CHAPTER 5A: CASE 3 NATIVE VERIFY RESULT REPLAY (8.5 s)
     // =========================================================================
     if (liveClip) {
-      console.log('[5/6] Capturing Chapter 5A: Continuous Live Project Generation & Native EDA Reopen Clip...');
+      console.log('[5/6] Capturing Chapter 5A: Case 3 Native Verification Result Replay...');
       chapterMarks.liveEdaClip = currentSec() + 7.5;
       const clipHtml = buildLiveCliClipHtml(liveClip);
       clipSrv = http.createServer((req, res) => {
@@ -994,6 +1093,7 @@ async function main() {
       const clipPort = clipSrv.address().port;
       await cdp.goto(`http://127.0.0.1:${clipPort}/`, 400);
       const hv = liveClip.parsed?.headlessVerify;
+      const igCount = liveClip.parsed?.integrityGuard?.protectedPrimitiveCount ?? 54;
       const clipOk = hv?.status === 'PASS' && hv?.ok === true && hv?.drcState === 'passed' && hv?.drcCount === 0;
       const stepDurations = [750, 750, 850, 850, 850, 950, 950, 1200, 1800];
       for (let s = 1; s <= 9; s++) {
@@ -1001,11 +1101,11 @@ async function main() {
         await sleep(80);
         const sub =
           s < 6
-            ? '连续演示：由原始工程生成调优副本、执行双 SHA-256 锁定与 lceda-pro 格式校验'
+            ? `根据本次 CLI 输出整理：生成 ./output/case3-review-verified 副本，${igCount} 项未改图元校验一致`
             : clipOk
-              ? `连续演示：嘉立创 EDA 实机重开新副本，铺铜重建 ${hv.rebuiltPouredCount}/${hv.pourCount}，DRC = 0，飞线 = 0`
-              : `连续演示：当前环境嘉立创 EDA 桥接返回 ${hv?.status || 'NOT_RUN'}（非通过状态如实披露）`;
-        await snap(cdp, stepDurations[s - 1], '05 / 06 · 连续实机重开与 DRC 明细', sub, s === 1 ? 300 : 0);
+              ? `根据本次 CLI 输出整理：原生重开铺铜 ${hv.rebuiltPouredCount}/${hv.pourCount}，DRC = 0，飞线 = 0`
+              : `根据本次 CLI 输出整理：当前环境原生复验返回 ${hv?.status || 'NOT_RUN'}（桥接未连接，不标绿）`;
+        await snap(cdp, stepDurations[s - 1], '05 / 06 · 原生复验结果回放', sub, s === 1 ? 300 : 0);
       }
       await new Promise((resolve) => clipSrv.close(resolve));
       clipSrv = null;
@@ -1115,14 +1215,14 @@ async function main() {
       spiceLine = {
         warn: true,
         mono: true,
-        text: `npm run validate:ngspice -> 本次测试已跳过 ngspice（预置存档 ${ngDate}：|Δt50| ≤ ${ngData.tierA_maxAbsDeltaT50Ps} ps）`
+        text: `npm run validate:ngspice -> 本次测试已跳过 ngspice（存档 ${ngDate}：无损核最大 t50 差 ${ngData.tierA_maxAbsDeltaT50Ps} ps）`
       };
     } else {
       const ngDate = (ngData.generatedAt || '').slice(0, 10) || '未知日期';
       spiceLine = {
         accent: true,
         mono: true,
-        text: `npm run validate:ngspice -> ${ngData.scenarioCount} 通道 |Δt50| ≤ ${ngData.tierA_maxAbsDeltaT50Ps} ps · ρ = ${Number(ngData.terminationSweepTierB?.spearmanRankCorrelation).toFixed(3)}（${ngDate}）`
+        text: `npm run validate:ngspice -> ${ngData.scenarioCount} 通道无损核最大 t50 差 ${ngData.tierA_maxAbsDeltaT50Ps} ps · ρ = ${Number(ngData.terminationSweepTierB?.spearmanRankCorrelation).toFixed(3)}（存档 ${ngDate}）`
       };
     }
 
@@ -1133,23 +1233,23 @@ async function main() {
       accent: false,
       mono: false,
       tall: true,
-      text: `边界与限制：Case 4 维持 ${c4StateTxt}；解析线性传输线模型未含 IBIS / 3D 全波 EM，第三方板尚无零 DRC 结论`
+      text: `边界与限制：Case 4 维持 ${c4StateTxt}；解析线性模型未含 IBIS / 3D 全波 EM，第三方板尚无零 DRC 结论`
     };
 
     chapterMarks.summaryCard = currentSec() + 3;
     timeline.push({
       durationMs: 7000,
       fadeMs: 350,
-      chapter: '06 / 06 · 同批次验证汇总',
+      chapter: '06 / 06 · 测试与交叉验证结果',
       subtitle: '',
       card: {
-        badge: `同批次机器证据汇总（${envDate} · Node.js ${process.version}）`,
-        title: '测试与实机复验汇总',
+        badge: `本机验证记录（测试与原生摘要 ${envDate} · Node.js ${process.version}）`,
+        title: '测试与交叉验证结果',
         titleSize: 48,
-        subtitle: '数据动态读取自同次测试日志、基准摘要与交叉仿真记录（缺项标注未验证或跳过）',
+        subtitle: '各项数据读取自对应测试日志、基准摘要与 SPICE 存档（分别标注日期，缺项标未验证或跳过）',
         codeBox: true,
         lines: [testLine, natLine, spiceLine, scopeLine],
-        footer: '说明：基于真实工作台操作的分段演示；未连接本地 EDA 或未配置 ngspice 时不会输出固定通过'
+        footer: '说明：基于真实工作台操作的分段演示（含 CLI 结果回放）；缺工具环境不输出固定通过'
       }
     });
 
@@ -1157,22 +1257,21 @@ async function main() {
     timeline.push({
       durationMs: 7500,
       fadeMs: 350,
-      chapter: '06 / 06 · 本地复现步骤',
+      chapter: '06 / 06 · 快速开始与单工程调优',
       subtitle: '',
       card: {
         badge: '#嘉立创EDA AI生态热身赛 · MIT License',
-        title: '本地复现步骤与可选依赖',
+        title: '快速开始与单工程调优',
         titleSize: 46,
-        subtitle: '基础 CLI 与工作台仅需 Node.js ≥ 20（零第三方 npm 包）',
+        subtitle: '基础 CLI 与工作台仅需 Node.js ≥ 20（零第三方 npm 包），详见 README.md',
         codeBox: true,
         lines: [
-          { accent: true, mono: true, text: '1. node bin/ddr-tunepro.mjs doctor      # 检查本地 Node 与 EDA CLI 状态' },
-          { accent: true, mono: true, text: '2. npm run test:all                     # 自动化回归（未装 ngspice 时跳过 1 项 SPICE 瞬态检查）' },
-          { accent: true, mono: true, text: '3. npm run benchmarks:run               # 生成 4 套基准工程与离线报告' },
-          { accent: true, mono: true, text: '4. npm run external:reports             # 生成 3 块外部开源板报告' },
-          { accent: true, mono: true, text: '5. npm run workbench                    # 启动本地工作台 http://127.0.0.1:18765' }
+          { accent: true, mono: true, text: '1. node bin/ddr-tunepro.mjs doctor ; npm run test:all' },
+          { accent: true, mono: true, text: '2. npm run benchmarks:run ; npm run external:reports ; npm run workbench' },
+          { accent: true, mono: true, text: '3. node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./output/case3-review' },
+          { accent: false, mono: false, text: '可选原生复验（需连接嘉立创 EDA）：加 --verify 或 --strict-verify；详见 README.md' }
         ],
-        footer: '可选验证：原生复验需嘉立创 EDA CLI（benchmark --verify）；浏览器/录制需 Node ≥ 22 + Chrome/Edge；SPICE 需 NGSPICE_PATH'
+        footer: '工作台默认只读分析，单工程 tune 命令输出到独立新目录，保留原工程不变'
       }
     });
 

@@ -63,12 +63,23 @@ npm.cmd run external:reports
 npm.cmd run workbench
 ```
 
-执行完上述 5 步后，浏览器访问 `http://127.0.0.1:18765` 即可打开交互式工作台（含「交互演示」「工程分析」「验证中心」与「打开工程」本地只读分析入口）。
+执行完上述 5 步后，浏览器访问 `http://127.0.0.1:18765` 即可打开交互式工作台（含「交互演示」「工程分析」「验证中心」与「打开工程」本地只读分析入口；工程分析页顶栏提供「调优命令」弹窗可直接复制单工程调优命令）。
+
+### 单工程调优（生成修改后的 PCB 工程副本）
+
+工作台的「打开工程」默认执行**只读分析**，不会修改原工程。完成问题定位后，执行以下单工程调优命令即可在独立新目录输出绕线后的 `.eprj3` 工程与交互式报告（保留原工程不变）：
+
+```powershell
+node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./output/case3-review
+```
+
+- **实测输出**：生成 `./output/case3-review/lpddr4-crosslayer-trap.eprj3` 与 `./output/case3-review/ddr-tunepro-report.html`，Case 3 计算偏斜由 `49.26 ps` 收敛至 `0.00 ps`；未加 `--verify` 时原生复验记为 `SKIPPED`。
+- **附带原生复验**：如需同时在本地嘉立创 EDA 专业版重开并执行铺铜/DRC 复验，请先连接桌面端桥接，输出到另一个新目录并加 `--verify`（如 `--out ./output/case3-review-verified --verify`）；在自动化脚本中可加 `--strict-verify`，未获原生 `PASS` 时以退出码 `2` 退出。
 
 > **测试结果与环境口径说明**：
 > - **默认干净克隆环境（未在 `PATH` 或 `NGSPICE_PATH` 配置 `ngspice`）**：`npm run test:all` 实测 **`40` 通过、`0` 失败、`1` 跳过**（跳过的 1 项为 `ngspice` 实时瞬态交叉验证；仓库内预置的交叉仿真存档 `docs/validation/ngspice-crosscheck.json` 生成日期为 **`2026-12-27`**，不捆绑任何本机私有路径）。
 > - **配置本机 `NGSPICE_PATH` 后**：`npm run test:all` 实测 **`41` 通过、`0` 失败、`0` 跳过**。
-> - **普通 `npm run benchmarks:run` 不会执行嘉立创 EDA 原生重开**（仅执行 `lceda-pro format validate` 若检测到 CLI），因此此时工作台原生复验列会如实显示「待执行」；如需执行原生重开签核，请见下方可选验证。
+> - **普通 `npm run benchmarks:run` 不会执行嘉立创 EDA 原生重开**（仅执行 `lceda-pro format validate` 若检测到 CLI），此时工作台原生复验列会如实显示「待执行」；如需执行原生重开签核，请见下方可选验证。
 
 ---
 
@@ -83,9 +94,9 @@ npm.cmd run workbench
    node bin/ddr-tunepro.mjs benchmark --verify --overwrite
    & 'C:\Program Files\lceda-pro\lceda-pro.exe' stop
    ```
-   > 若桌面端桥接未连接，`benchmark --verify` 会如实记录 `BRIDGE_OFFLINE`（环境不可用），绝不会伪装为通过。录制 4/4 原生通过视频前，请确认当前取用的 `benchmark-summary.json` 已完成 `--verify` 复验。
+   > **退出码与原生通过的区别**：默认 `benchmark --verify` 在桥接未连接时会如实记录 `BRIDGE_OFFLINE`（环境不可用）并以退出码 `0` 结束（表示命令运行完成，不代表原生通过）；自动化流水线如需在未全量原生 `PASS` 时强制失败，请追加 **`--strict-verify`**（未通过时退出码为 `2`）。录制 4/4 原生通过视频前，请确认当前取用的 `benchmark-summary.json` 已完成 `--verify` 复验。
 
-2. **真实 Chrome 浏览器端到端验收与 7 组异常探针校验（需 Node.js ≥ 22 全局 `WebSocket` + 本机 Chrome/Edge + 先完成上面第 3、4 步生成 7 份报告）**：
+2. **真实 Chrome 浏览器端到端验收与 15 组异常探针校验（需 Node.js ≥ 22 全局 `WebSocket` + 本机 Chrome/Edge + 先完成上面第 3、4 步生成 7 份报告）**：
    ```powershell
    npm.cmd run verify:browser -- --mode after --out ./output/browser-verify
    # 反向破坏预期自检（必须以非零状态码退出，证明脚本能拦截误报）：
@@ -94,10 +105,10 @@ npm.cmd run workbench
 
 3. **录制 1600×900 演示视频（需 Node.js ≥ 22 + 本机 Chrome/Edge + 全部 7 份报告）**：
    ```powershell
-   # 传入同次测试日志，脚本自动检测实际 MP4 编码盒（Chrome 159 实测为 H.264 / avc1.640028，无音轨）
+   # 传入测试日志，脚本自动检测实际 MP4 编码盒（Chrome 159 实测为 H.264 / avc1.640028，无音轨）
    node scripts/record-demo-video.mjs --out ./output/DDR-TunePro_demo_1600x900.mp4 --test-log ./test.log
    ```
-   > 所有测试计数、原生复验状态与 SPICE 指标均动态读取自传入的 `--test-log`、`benchmark-summary.json` 与 `ngspice-crosscheck.json`，缺证据或桥接离线时标注「未验证 / 跳过 / 环境不可用」；加 `--require-native-pass` 可在原生非 4/4 通过时直接中止录制。
+   > 视频为「基于真实工作台操作的分段演示（含 Case 3 原生复验结果回放）」；所有测试计数、原生复验状态与 SPICE 指标均动态读取自传入的 `--test-log`、`benchmark-summary.json` 与 `ngspice-crosscheck.json` 并分别标注日期，缺证据或桥接离线时标注「未验证 / 跳过 / 环境不可用」；加 `--require-native-pass` 可在原生非 4/4 通过时直接中止录制。
 
 4. **独立 `ngspice-47` 瞬态交叉仿真（需设置 `NGSPICE_PATH` 或 `PATH` 中存在 `ngspice_con`）**：
    ```powershell
