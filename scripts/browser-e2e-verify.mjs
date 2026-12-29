@@ -15,7 +15,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createWorkbenchServer } from '../src/workbench/server.mjs';
-import { CANONICAL_BENCHMARK_CASES } from '../src/report/verification-status.mjs';
+import { CANONICAL_BENCHMARK_CASES, CANONICAL_BENCHMARK_META } from '../src/report/verification-status.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -52,10 +52,10 @@ function checkPrerequisites(outputRoot) {
 function buildProbeFixtureSuite(tmpDir) {
   const batchTs = '2026-12-29T02:45:00.000Z';
   const specs = [
-    { caseId: CANONICAL_BENCHMARK_CASES[0], profile: 'DDR3L-1600', timingAfter: 'PASS', byteLaneCount: 2, byteLanePs: 0, addrCmdPs: 0, tBranchPs: 0, splitNets: 0, errorCount: 0, pourCount: 2 },
-    { caseId: CANONICAL_BENCHMARK_CASES[1], profile: 'DDR3L-1600', timingAfter: 'PASS', byteLaneCount: 0, byteLanePs: 0, addrCmdPs: 2.56, tBranchPs: 0, splitNets: 0, errorCount: 0, pourCount: 2 },
-    { caseId: CANONICAL_BENCHMARK_CASES[2], profile: 'LPDDR4-3200', timingAfter: 'PASS', byteLaneCount: 1, byteLanePs: 0, addrCmdPs: 0, tBranchPs: 0, splitNets: 0, errorCount: 0, pourCount: 2 },
-    { caseId: CANONICAL_BENCHMARK_CASES[3], profile: 'DDR4-2400', timingAfter: 'FAIL', byteLaneCount: 1, byteLanePs: 15.72, addrCmdPs: 0, tBranchPs: 0, splitNets: 5, errorCount: 6, pourCount: 3 }
+    { caseId: CANONICAL_BENCHMARK_CASES[0], projectName: CANONICAL_BENCHMARK_META[CANONICAL_BENCHMARK_CASES[0]].projectName, profile: 'DDR3L-1600', timingAfter: 'PASS', byteLaneCount: 2, byteLanePs: 0, addrCmdPs: 0, tBranchPs: 0, splitNets: 0, errorCount: 0, pourCount: 2 },
+    { caseId: CANONICAL_BENCHMARK_CASES[1], projectName: CANONICAL_BENCHMARK_META[CANONICAL_BENCHMARK_CASES[1]].projectName, profile: 'DDR3L-1600', timingAfter: 'PASS', byteLaneCount: 0, byteLanePs: 0, addrCmdPs: 2.56, tBranchPs: 0, splitNets: 0, errorCount: 0, pourCount: 2 },
+    { caseId: CANONICAL_BENCHMARK_CASES[2], projectName: CANONICAL_BENCHMARK_META[CANONICAL_BENCHMARK_CASES[2]].projectName, profile: 'LPDDR4-3200', timingAfter: 'PASS', byteLaneCount: 1, byteLanePs: 0, addrCmdPs: 0, tBranchPs: 0, splitNets: 0, errorCount: 0, pourCount: 2 },
+    { caseId: CANONICAL_BENCHMARK_CASES[3], projectName: CANONICAL_BENCHMARK_META[CANONICAL_BENCHMARK_CASES[3]].projectName, profile: 'DDR4-2400', timingAfter: 'FAIL', byteLaneCount: 1, byteLanePs: 15.72, addrCmdPs: 0, tBranchPs: 0, splitNets: 5, errorCount: 6, pourCount: 3 }
   ];
   const baseRows = specs.map((s) => {
     const cDir = path.join(tmpDir, `${s.caseId}_tuned`);
@@ -79,11 +79,14 @@ function buildProbeFixtureSuite(tmpDir) {
       JSON.stringify(
         {
           generatedAt: batchTs,
+          projectName: s.projectName,
           profile: s.profile,
           verdicts: { timingAfter: s.timingAfter, nativeVerify: 'PASS' },
           before: { byteLaneWorstSkewPs: s.caseId.includes('case3') ? 49.26 : 30.77 },
           after: {
             status: s.timingAfter,
+            ddrNetCount: 11,
+            evaluatedCheckGroups: 2,
             byteLaneCount: s.byteLaneCount,
             byteLaneWorstSkewPs: s.byteLanePs,
             intraPairWorstSkewPs: 0,
@@ -117,6 +120,14 @@ function buildProbeFixtureSuite(tmpDir) {
     };
   });
 
+  // Prepare edited-detail for after-fail probe (verdicts.timingAfter=PASS vs after.status=FAIL in same file)
+  const editedDir = path.join(tmpDir, 'edited-detail');
+  fs.mkdirSync(editedDir, { recursive: true });
+  const c3Json = JSON.parse(fs.readFileSync(baseRows[2].reportHtml.replace(/html$/, 'json'), 'utf8'));
+  c3Json.after.status = 'FAIL';
+  fs.writeFileSync(path.join(editedDir, 'ddr-tunepro-report.json'), JSON.stringify(c3Json, null, 2), 'utf8');
+  fs.writeFileSync(path.join(editedDir, 'ddr-tunepro-report.html'), '<!doctype html>', 'utf8');
+
   const transforms = {
     control: (x) => x,
     'no-counts': (x) => {
@@ -137,7 +148,37 @@ function buildProbeFixtureSuite(tmpDir) {
     'positive-drc': (x) => {
       x[0].headlessVerify.drcCount = 2;
       return x;
-    }
+    },
+    'empty-timing': (x) => {
+      x[2] = { case: x[2].case, verdicts: { timingAfter: 'PASS' } };
+      return x;
+    },
+    'after-fail': (x) => {
+      x[2].reportHtml = 'edited-detail/ddr-tunepro-report.html';
+      return x;
+    },
+    'byte-conflict': (x) => {
+      x[2].byteLanePs = '49.26 -> 49.26';
+      return x;
+    },
+    'unknown-native': (x) => {
+      x[0].headlessVerify.status = 'UNKNOWN';
+      return x;
+    },
+    'wrong-detail': (x) => {
+      x[2].reportHtml = x[0].reportHtml;
+      delete x[2].generatedAt;
+      return x;
+    },
+    'stale-detail': (x) => {
+      x[2].generatedAt = '2000-01-01T00:00:00.000Z';
+      return x;
+    },
+    'stale-row': (x) => {
+      x[2].headlessVerify.verifiedAt = '2000-01-01T00:00:00.000Z';
+      return x;
+    },
+    'lost-case3': (x) => x.filter((_, i) => i !== 2)
   };
 
   const out = {};
@@ -194,10 +235,24 @@ async function runSevenChromeProbes(cdp, outputRoot, outDir, onlyKeys = null) {
             };
           });
           const banner = root.querySelector('.scope-box')?.innerText.trim() || '';
+          const fmtCard = fmtEl?.closest('.v-kpi');
+          const natCard = natEl?.closest('.v-kpi');
+          const trapFlight = root.querySelector('.trap-box .big')?.innerText.trim() || '';
           return {
             banner,
-            formatKpi: { text: fmtEl?.innerText.trim() || '', color: fmtEl ? getComputedStyle(fmtEl).color : '' },
-            nativeKpi: { text: natEl?.innerText.trim() || '', color: natEl ? getComputedStyle(natEl).color : '' },
+            trapFlight,
+            formatKpi: {
+              text: fmtEl?.innerText.trim() || '',
+              cardText: fmtCard?.innerText.trim() || '',
+              height: fmtEl ? Math.round(fmtEl.getBoundingClientRect().height) : 0,
+              color: fmtEl ? getComputedStyle(fmtEl).color : ''
+            },
+            nativeKpi: {
+              text: natEl?.innerText.trim() || '',
+              cardText: natCard?.innerText.trim() || '',
+              height: natEl ? Math.round(natEl.getBoundingClientRect().height) : 0,
+              color: natEl ? getComputedStyle(natEl).color : ''
+            },
             fullTextHead: root.innerText.split('第三方')[0].slice(0, 1200),
             rows
           };
@@ -244,7 +299,7 @@ function evaluateProbeAssertions(probeResults, assertions, { selfTestFail = fals
   // 3. bad-drc-and-pour -> FAILED (red), names 铺铜 0/2, NEVER green
   const bp = probeResults['bad-drc-and-pour'];
   check('probe_badpour_api_failed', bp?.api?.nativeSummary?.state === 'FAILED' && bp?.api?.nativeSummary?.label.includes('铺铜 0/2'), bp?.api?.nativeSummary?.label);
-  check('probe_badpour_ui_red_pour02', bp?.ui?.nativeKpi?.color === RGB_ERR && bp?.ui?.nativeKpi?.text.includes('铺铜 0/2') && !bp?.ui?.nativeKpi?.text.includes('4/4 DRC 通过'), `${bp?.ui?.nativeKpi?.text} (${bp?.ui?.nativeKpi?.color})`);
+  check('probe_badpour_ui_red_pour02', bp?.ui?.nativeKpi?.color === RGB_ERR && bp?.ui?.nativeKpi?.cardText.includes('铺铜 0/2') && !bp?.ui?.nativeKpi?.cardText.includes('4/4 DRC 通过'), `${bp?.ui?.nativeKpi?.cardText} (${bp?.ui?.nativeKpi?.color})`);
   check('probe_badpour_case1_row_red', bp?.ui?.rows?.[2]?.native?.pillColor === RGB_ERR && bp?.ui?.rows?.[2]?.native?.text.includes('铺铜 0/2'), bp?.ui?.rows?.[2]?.native?.text);
 
   // 4. false-timing-pass -> Case 4 summary/detail conflict, red, shows 15.72 ps / 12 ps / 3.72 ps
@@ -262,10 +317,10 @@ function evaluateProbeAssertions(probeResults, assertions, { selfTestFail = fals
     c4Row?.text
   );
 
-  // 5. missing-case4 -> denominator /4 preserved on BOTH API and UI
+  // 5. missing-case4 -> denominator /4 preserved on BOTH API and UI + clean 1-line KPI main text
   const mc = probeResults['missing-case4'];
   check('probe_missing_api_3of4', mc?.api?.formatSummary?.total === 4 && mc?.api?.formatSummary?.passed === 3 && mc?.api?.nativeSummary?.total === 4 && mc?.api?.nativeSummary?.passed === 3, `${mc?.api?.formatSummary?.label} | ${mc?.api?.nativeSummary?.label}`);
-  check('probe_missing_ui_3of4_match', mc?.ui?.formatKpi?.text.includes('3/4') && mc?.ui?.nativeKpi?.text.includes('3/4') && mc?.ui?.rows?.[3]?.timing?.pillText === '未生成', `${mc?.ui?.formatKpi?.text} | ${mc?.ui?.nativeKpi?.text}`);
+  check('probe_missing_ui_3of4_clean_wrap', mc?.ui?.formatKpi?.text === '3/4 通过' && mc?.ui?.nativeKpi?.text === '3/4 通过' && mc?.ui?.formatKpi?.height <= 42 && mc?.ui?.nativeKpi?.height <= 42 && mc?.ui?.formatKpi?.cardText.includes('1 例未检查') && mc?.ui?.nativeKpi?.cardText.includes('1 例待执行') && mc?.ui?.rows?.[3]?.timing?.pillText === '未生成', JSON.stringify({ f: mc?.ui?.formatKpi, n: mc?.ui?.nativeKpi }));
 
   // 6. duplicate-case1 -> INVALID (red) on BOTH API and UI
   const dc = probeResults['duplicate-case1'];
@@ -284,6 +339,41 @@ function evaluateProbeAssertions(probeResults, assertions, { selfTestFail = fals
   const pd = probeResults['positive-drc'];
   check('probe_posdrc_api_2', pd?.api?.nativeSummary?.state === 'FAILED' && pd?.api?.nativeSummary?.totalDrcViolations === 2, pd?.api?.nativeSummary?.label);
   check('probe_posdrc_ui_red_2', pd?.ui?.nativeKpi?.color === RGB_ERR && pd?.ui?.nativeKpi?.text.includes('检出 2 项 DRC 违规'), `${pd?.ui?.nativeKpi?.text} (${pd?.ui?.nativeKpi?.color})`);
+
+  // 8. empty-timing -> Case 3 bare PASS without profile/metrics/detail -> amber 证据不足 (NEVER green!)
+  const et = probeResults['empty-timing'];
+  const etC3 = et?.ui?.rows?.[0]?.timing;
+  check('probe_emptytiming_ui_warn', et?.api?.byCase?.[CANONICAL_BENCHMARK_CASES[2]]?.timing?.state === 'INCOMPLETE' && etC3?.pillColor === RGB_WARN && etC3?.pillText === '证据不足' && !etC3?.pillText.includes('时序计算通过'), JSON.stringify(etC3));
+
+  // 9. after-fail -> same detail file verdicts.timingAfter=PASS vs after.status=FAIL -> red 明细内部冲突
+  const af = probeResults['after-fail'];
+  const afC3 = af?.ui?.rows?.[0]?.timing;
+  check('probe_afterfail_ui_red', af?.api?.byCase?.[CANONICAL_BENCHMARK_CASES[2]]?.timing?.state === 'FAIL' && afC3?.pillColor === RGB_ERR && afC3?.pillText === '明细内部冲突', JSON.stringify(afC3));
+
+  // 10. byte-conflict -> summary 49.26 ps vs detail 0 ps -> red 摘要与明细数值冲突 showing BOTH values
+  const bc = probeResults['byte-conflict'];
+  const bcC3 = bc?.ui?.rows?.[0]?.timing;
+  check('probe_byteconflict_ui_red', bc?.api?.byCase?.[CANONICAL_BENCHMARK_CASES[2]]?.timing?.state === 'FAIL' && bcC3?.pillColor === RGB_ERR && bcC3?.text.includes('49.26') && bcC3?.text.includes('0.00'), JSON.stringify(bcC3));
+
+  // 11. unknown-native -> status=UNKNOWN + ok=true -> red INVALID, NEVER green 4/4
+  const un = probeResults['unknown-native'];
+  check('probe_unknownnative_ui_red', un?.api?.nativeSummary?.state === 'INVALID' && un?.ui?.nativeKpi?.color === RGB_ERR && !un?.ui?.nativeKpi?.cardText.includes('4/4 DRC 通过') && un?.ui?.rows?.[2]?.native?.pillColor === RGB_ERR, JSON.stringify({ kpi: un?.ui?.nativeKpi, row: un?.ui?.rows?.[2]?.native }));
+
+  // 12. wrong-detail -> Case 3 pointing to Case 1 detail without generatedAt -> red INVALID
+  const wd = probeResults['wrong-detail'];
+  check('probe_wrongdetail_ui_red', wd?.api?.byCase?.[CANONICAL_BENCHMARK_CASES[2]]?.timing?.state === 'INVALID' && wd?.ui?.nativeKpi?.color === RGB_ERR && wd?.ui?.rows?.[0]?.timing?.pillColor === RGB_ERR, JSON.stringify({ kpi: wd?.ui?.nativeKpi, row: wd?.ui?.rows?.[0]?.timing }));
+
+  // 13. stale-detail -> Case 3 generatedAt=2000-01-01 -> red INVALID
+  const sd = probeResults['stale-detail'];
+  check('probe_staledetail_ui_red', sd?.api?.byCase?.[CANONICAL_BENCHMARK_CASES[2]]?.timing?.state === 'INVALID' && sd?.ui?.nativeKpi?.color === RGB_ERR && sd?.ui?.rows?.[0]?.timing?.pillColor === RGB_ERR, JSON.stringify({ kpi: sd?.ui?.nativeKpi, row: sd?.ui?.rows?.[0]?.timing }));
+
+  // 14. stale-row -> Case 3 verifiedAt=2000-01-01 -> red INVALID
+  const sr = probeResults['stale-row'];
+  check('probe_stalerow_ui_red', sr?.api?.byCase?.[CANONICAL_BENCHMARK_CASES[2]]?.native?.state === 'INVALID' && sr?.ui?.nativeKpi?.color === RGB_ERR && sr?.ui?.rows?.[0]?.native?.pillColor === RGB_ERR, JSON.stringify({ kpi: sr?.ui?.nativeKpi, row: sr?.ui?.rows?.[0]?.native }));
+
+  // 15. lost-case3 -> Case 3 missing -> flight time box shows 未生成 (NEVER hardcoded 49.26 ps)
+  const lc = probeResults['lost-case3'];
+  check('probe_lostcase3_no_hardcoded_4926', lc?.api?.case3FlightSkewPs === null && lc?.ui?.trapFlight === '未生成' && !lc?.ui?.trapFlight.includes('49.26'), JSON.stringify({ api: lc?.api?.case3FlightSkewPs, ui: lc?.ui?.trapFlight }));
 }
 
 function parseFlags(argv) {
@@ -725,6 +815,18 @@ async function run() {
       };
     })()`);
     const eng1440Shot = await cdp.screenshot(path.join(outDir, 'eng_case3_1440.png'));
+
+    // Check single-project tune command dialog opens and closes cleanly
+    await cdp.evalJs(`document.getElementById('btn-tune-guide')?.click()`);
+    await sleep(180);
+    const tuneGuideCheck = await cdp.evalJs(`({
+      open: Boolean(document.getElementById('tune-dlg')?.open),
+      basicCmd: document.getElementById('tune-cmd-basic')?.innerText.trim() || '',
+      verifyCmd: document.getElementById('tune-cmd-verify')?.innerText.trim() || ''
+    })`);
+    await cdp.pressKey('Escape', 'Escape', 27);
+    await sleep(120);
+    engCase3Metrics.tuneGuideCheck = tuneGuideCheck;
 
     // Check view switching preserves selectedNet & paused time
     const viewPreserveCheck = await cdp.evalJs(`(async () => {
@@ -1254,6 +1356,13 @@ async function run() {
   const eng = report.p1_1_engineeringPage;
   check('eng_pcb_top_1440', eng.engCase3Metrics?.pcbStageTopInViewport <= 340, String(eng.engCase3Metrics?.pcbStageTopInViewport));
   check('eng_pcb_top_1280', eng.eng1280Top <= 340, String(eng.eng1280Top));
+  check(
+    'eng_tune_command_guide',
+    eng.engCase3Metrics?.tuneGuideCheck?.open &&
+      eng.engCase3Metrics?.tuneGuideCheck?.basicCmd.includes('node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./output/case3-review') &&
+      eng.engCase3Metrics?.tuneGuideCheck?.verifyCmd.includes('--verify'),
+    JSON.stringify(eng.engCase3Metrics?.tuneGuideCheck)
+  );
   check(
     'eng_case4_locate_dq1_dq2',
     eng.case4Locate?.hasLocateBtn &&

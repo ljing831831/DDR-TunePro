@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   CANONICAL_BENCHMARK_CASES,
+  CANONICAL_BENCHMARK_META,
   classifyCaseNativeVerify,
   classifyFormatCheck,
   classifyTimingStatus,
@@ -116,61 +117,127 @@ function parseArrowAfterPs(str) {
   if (typeof str !== 'string') return null;
   const parts = str.split('->');
   const raw = (parts.length > 1 ? parts[parts.length - 1] : parts[0]).replace(/ps/gi, '').trim();
-  if (!raw) return null;
+  if (!raw || raw === '—' || raw === 'N/A') return null;
   const n = Number(raw);
   return Number.isFinite(n) ? n : null;
 }
 
-function checkSameBatch(summaryGeneratedAt, detailGeneratedAt) {
-  if (!summaryGeneratedAt || !detailGeneratedAt) return { sameBatch: true, batchMismatch: false };
+function resolveDetailJsonPath(reportHtml, summaryPath) {
+  if (!reportHtml || typeof reportHtml !== 'string') return null;
+  const relDir = path.dirname(reportHtml);
+  if (path.isAbsolute(reportHtml)) {
+    return path.join(relDir, 'ddr-tunepro-report.json');
+  }
+  const bySummary = path.resolve(path.dirname(summaryPath), relDir, 'ddr-tunepro-report.json');
+  if (fs.existsSync(bySummary)) return bySummary;
+  return path.resolve(relDir, 'ddr-tunepro-report.json');
+}
+
+function checkSameBatch(summaryGeneratedAt, detailGeneratedAt, hasDetail = false) {
+  if (!hasDetail) return { sameBatch: true, batchMismatch: false, missingTimestamp: false };
+  if (!summaryGeneratedAt || !detailGeneratedAt) {
+    return { sameBatch: false, batchMismatch: false, missingTimestamp: true };
+  }
   const t1 = Date.parse(summaryGeneratedAt);
   const t2 = Date.parse(detailGeneratedAt);
   if (!Number.isFinite(t1) || !Number.isFinite(t2)) {
     const mismatch = String(summaryGeneratedAt) !== String(detailGeneratedAt);
-    return { sameBatch: !mismatch, batchMismatch: mismatch };
+    return { sameBatch: !mismatch, batchMismatch: mismatch, missingTimestamp: false };
   }
   const mismatch = Math.abs(t1 - t2) > 5000;
-  return { sameBatch: !mismatch, batchMismatch: mismatch };
+  return { sameBatch: !mismatch, batchMismatch: mismatch, missingTimestamp: false };
+}
+
+function checkDetailIdentity(caseId, row, reportJsonRaw) {
+  const meta = CANONICAL_BENCHMARK_META[caseId] || null;
+  const reasons = [];
+  if (typeof row?.reportHtml === 'string') {
+    for (const otherId of CANONICAL_BENCHMARK_CASES) {
+      if (otherId !== caseId && row.reportHtml.includes(otherId)) {
+        reasons.push(`reportHtml 路径指向其他案例（${otherId}）`);
+        break;
+      }
+    }
+  }
+  if (reportJsonRaw && typeof reportJsonRaw === 'object') {
+    if (meta?.projectName && reportJsonRaw.projectName && reportJsonRaw.projectName !== meta.projectName) {
+      reasons.push(`工程名不匹配（预期 ${meta.projectName}，明细为 ${reportJsonRaw.projectName}）`);
+    }
+    if (meta?.profile && reportJsonRaw.profile && reportJsonRaw.profile !== meta.profile) {
+      reasons.push(`标准不匹配（预期 ${meta.profile}，明细为 ${reportJsonRaw.profile}）`);
+    }
+    if (row?.profile && reportJsonRaw.profile && row.profile !== reportJsonRaw.profile) {
+      reasons.push(`摘要与明细标准不一致（${row.profile} vs ${reportJsonRaw.profile}）`);
+    }
+  }
+  return {
+    mismatch: reasons.length > 0,
+    reason: reasons.length > 0 ? `明细归属冲突：${reasons.join('；')}，请重新生成` : null
+  };
+}
+
+function checkSubTimestamp(rowTs, detailTs, batchTs, label) {
+  if (rowTs && detailTs) {
+    const t1 = Date.parse(rowTs);
+    const t2 = Date.parse(detailTs);
+    const diff = Number.isFinite(t1) && Number.isFinite(t2) ? Math.abs(t1 - t2) > 5000 : String(rowTs) !== String(detailTs);
+    if (diff) {
+      return {
+        conflict: true,
+        reason: `${label}时间戳与同批次明细不一致（摘要 ${rowTs} vs 明细 ${detailTs}），请重新验证`
+      };
+    }
+  }
+  if (rowTs && batchTs) {
+    const tSub = Date.parse(rowTs);
+    const tBatch = Date.parse(batchTs);
+    if (Number.isFinite(tSub) && Number.isFinite(tBatch) && Math.abs(tSub - tBatch) > 600000) {
+      return {
+        conflict: true,
+        reason: `${label}时间戳（${rowTs}）与同批次生成时间（${batchTs}）偏差过大，请重新验证`
+      };
+    }
+  }
+  return { conflict: false, reason: null };
 }
 
 function buildApplicableMetrics(profileName, reportJson, row) {
-  const prof =
-    (profileName && JEDEC_PROFILES[profileName]) ||
-    (profileName ? resolveJedecProfile(profileName) : null);
+  const prof = profileName && JEDEC_PROFILES[profileName] ? JEDEC_PROFILES[profileName] : null;
   const bud = prof?.budgetsPs || {};
   const after = reportJson?.after || null;
   const metrics = [];
+  const metricConflicts = [];
+  let hasMeasuredEvidence = false;
 
-  const byteVal =
-    typeof after?.byteLaneWorstSkewPs === 'number'
-      ? after.byteLaneWorstSkewPs
-      : parseArrowAfterPs(row?.byteLanePs);
-  const intraVal =
-    typeof after?.intraPairWorstSkewPs === 'number'
-      ? after.intraPairWorstSkewPs
-      : parseArrowAfterPs(row?.intraPairPs);
-  const addrVal =
-    typeof after?.addrCmdWorstSkewPs === 'number'
-      ? after.addrCmdWorstSkewPs
-      : parseArrowAfterPs(row?.addrCmdPs);
-  const tbVal =
-    typeof after?.tBranchWorstAsymPs === 'number'
-      ? after.tBranchWorstAsymPs
-      : parseArrowAfterPs(row?.tBranchAsymPs);
+  const specs = [
+    { name: '字节组 DQ↔DQS', rowKey: 'byteLanePs', afterKey: 'byteLaneWorstSkewPs', limit: bud.byteLaneDqToDqsMaxPs ?? null, forceIfCount: (after?.byteLaneCount ?? 0) > 0 },
+    { name: '差分对内偏斜', rowKey: 'intraPairPs', afterKey: 'intraPairWorstSkewPs', limit: bud.intraPairMaxPs ?? null, forceIfCount: false },
+    { name: '地址相对 CK', rowKey: 'addrCmdPs', afterKey: 'addrCmdWorstSkewPs', limit: bud.addrCmdToCkMaxPs ?? null, forceIfCount: false },
+    { name: 'T 分支两臂时差', rowKey: 'tBranchAsymPs', afterKey: 'tBranchWorstAsymPs', limit: bud.tBranchAsymMaxPs ?? null, forceIfCount: false }
+  ];
 
-  if (byteVal !== null && ((after?.byteLaneCount ?? 0) > 0 || byteVal > 0)) {
-    metrics.push({ name: '字节组 DQ↔DQS', actualPs: byteVal, limitPs: bud.byteLaneDqToDqsMaxPs ?? null });
+  for (const sp of specs) {
+    const rowVal = parseArrowAfterPs(row?.[sp.rowKey]);
+    const detailVal = typeof after?.[sp.afterKey] === 'number' && Number.isFinite(after[sp.afterKey]) ? after[sp.afterKey] : null;
+    if (rowVal !== null || detailVal !== null) hasMeasuredEvidence = true;
+    if (rowVal !== null && detailVal !== null && Math.abs(rowVal - detailVal) > 0.05) {
+      metricConflicts.push({ name: sp.name, summaryPs: rowVal, detailPs: detailVal });
+    }
+    const worstVal =
+      rowVal !== null && detailVal !== null
+        ? Math.max(rowVal, detailVal)
+        : detailVal !== null
+          ? detailVal
+          : rowVal;
+    if (worstVal !== null && (sp.forceIfCount || worstVal > 0)) {
+      metrics.push({ name: sp.name, actualPs: worstVal, limitPs: sp.limit });
+    }
   }
-  if (intraVal !== null && intraVal > 0) {
-    metrics.push({ name: '差分对内偏斜', actualPs: intraVal, limitPs: bud.intraPairMaxPs ?? null });
+  if ((after?.ddrNetCount ?? 0) > 0 || (after?.evaluatedCheckGroups ?? 0) > 0) {
+    hasMeasuredEvidence = true;
   }
-  if (addrVal !== null && addrVal > 0) {
-    metrics.push({ name: '地址相对 CK', actualPs: addrVal, limitPs: bud.addrCmdToCkMaxPs ?? null });
-  }
-  if (tbVal !== null && tbVal > 0) {
-    metrics.push({ name: 'T 分支两臂时差', actualPs: tbVal, limitPs: bud.tBranchAsymMaxPs ?? null });
-  }
-  return metrics;
+
+  return { metrics, metricConflicts, hasMeasuredEvidence, hasKnownProfile: Boolean(prof) };
 }
 
 const FORMAT_SEVERITY = { INVALID: 5, FAILED: 4, INCOMPLETE: 3, NOT_RUN: 2, PASSED: 1 };
@@ -311,36 +378,61 @@ export function buildLiveStatusPayload({
       continue;
     }
 
-    const reportJsonPath = row.reportHtml
-      ? path.join(path.dirname(row.reportHtml), 'ddr-tunepro-report.json')
-      : null;
+    const reportJsonPath = resolveDetailJsonPath(row.reportHtml, summaryPath);
     const reportJsonRaw = reportJsonPath ? readJsonSafe(reportJsonPath) : null;
-    const batch = checkSameBatch(row.generatedAt || null, reportJsonRaw?.generatedAt || null);
-    // NEVER stitch stale detail reports from a different batch!
-    const reportJson = batch.batchMismatch ? null : reportJsonRaw;
+    const identity = checkDetailIdentity(caseId, row, reportJsonRaw);
+    const batch = checkSameBatch(row.generatedAt || null, reportJsonRaw?.generatedAt || null, Boolean(reportJsonRaw));
+    const linkBroken = identity.mismatch || batch.batchMismatch || batch.missingTimestamp;
+    // NEVER stitch mismatched, unverified-timestamp, or stale detail reports!
+    const reportJson = linkBroken ? null : reportJsonRaw;
 
     const genAt = row.generatedAt || reportJson?.generatedAt || null;
     if (genAt && (!latestGeneratedAt || genAt > latestGeneratedAt)) latestGeneratedAt = genAt;
+
+    const brokenLabel = identity.mismatch ? '明细归属冲突' : batch.missingTimestamp ? '批次时间缺失' : '批次不匹配';
+    const brokenShort = identity.mismatch ? '归属冲突' : batch.missingTimestamp ? '批次缺失' : '批次冲突';
+    const brokenReason = identity.mismatch
+      ? identity.reason
+      : batch.missingTimestamp
+        ? '摘要或明细缺少 generatedAt 时间戳，无法确认属于同一批次，请重新验证'
+        : '汇总记录与明细生成时间不一致，禁止跨批次拼接，请重新验证';
 
     const hasOwnFormat = Object.prototype.hasOwnProperty.call(row, 'formatCheck') && row.formatCheck !== undefined;
     const rowFormatCls = hasOwnFormat ? classifyFormatCheck(row.formatCheck) : null;
     const detailFormatCls = reportJson && Object.prototype.hasOwnProperty.call(reportJson, 'formatCheck')
       ? classifyFormatCheck(reportJson.formatCheck)
       : null;
-    const fCls = batch.batchMismatch
+    const fmtTsCheck = checkSubTimestamp(
+      row.formatCheck?.checkedAt || null,
+      reportJson?.formatCheck?.checkedAt || null,
+      genAt,
+      '格式检查'
+    );
+    const fCls = linkBroken
       ? {
           state: 'INVALID',
           tone: 'err',
-          label: '批次不匹配',
-          shortLabel: '批次冲突',
+          label: brokenLabel,
+          shortLabel: brokenShort,
           errorCount: null,
           warningCount: null,
           checkedAt: null,
-          reason: '汇总记录与明细生成时间不一致，禁止跨批次拼接，请重新验证'
+          reason: brokenReason
         }
-      : hasOwnFormat
-        ? pickStricterClassification(rowFormatCls, detailFormatCls, FORMAT_SEVERITY)
-        : detailFormatCls || classifyFormatCheck(null);
+      : fmtTsCheck.conflict
+        ? {
+            state: 'INVALID',
+            tone: 'err',
+            label: '校验时间冲突',
+            shortLabel: '时间冲突',
+            errorCount: null,
+            warningCount: null,
+            checkedAt: row.formatCheck?.checkedAt || null,
+            reason: fmtTsCheck.reason
+          }
+        : hasOwnFormat
+          ? pickStricterClassification(rowFormatCls, detailFormatCls, FORMAT_SEVERITY)
+          : detailFormatCls || classifyFormatCheck(null);
 
     const hasOwnNative = Object.prototype.hasOwnProperty.call(row, 'headlessVerify') && row.headlessVerify !== undefined;
     const rowNativeFallback = row.verdicts?.nativeVerify || (hasOwnNative ? undefined : 'SKIPPED');
@@ -352,33 +444,55 @@ export function buildLiveStatusPayload({
     const detailNativeCls = reportJson && (reportJson.headlessVerify !== undefined || reportJson.verdicts?.nativeVerify)
       ? classifyCaseNativeVerify(reportJson.headlessVerify ?? null, reportJson.verdicts?.nativeVerify || 'SKIPPED')
       : null;
-    const nc = batch.batchMismatch
+    const natTsCheck = checkSubTimestamp(
+      row.headlessVerify?.verifiedAt || null,
+      reportJson?.headlessVerify?.verifiedAt || null,
+      genAt,
+      '原生复验'
+    );
+    const nc = linkBroken
       ? {
           state: 'INVALID',
           tone: 'err',
-          label: '批次不匹配',
-          shortLabel: '批次冲突',
-          rawStatus: 'BATCH_MISMATCH',
+          label: brokenLabel,
+          shortLabel: brokenShort,
+          rawStatus: identity.mismatch ? 'IDENTITY_MISMATCH' : batch.missingTimestamp ? 'MISSING_TIMESTAMP' : 'BATCH_MISMATCH',
           drcState: null,
           drcCount: null,
           ratlineCount: null,
           pourCount: null,
           rebuiltPouredCount: null,
           verifiedAt: null,
-          reason: '汇总记录与明细生成时间不一致，禁止跨批次拼接，请重新验证'
+          reason: brokenReason
         }
-      : rowNativeCls
-        ? pickStricterClassification(rowNativeCls, detailNativeCls, NATIVE_SEVERITY)
-        : detailNativeCls || classifyCaseNativeVerify(null, 'SKIPPED');
+      : natTsCheck.conflict
+        ? {
+            state: 'INVALID',
+            tone: 'err',
+            label: '复验时间冲突',
+            shortLabel: '时间冲突',
+            rawStatus: 'STALE_VERIFIED_AT',
+            drcState: row.headlessVerify?.drcState ?? null,
+            drcCount: null,
+            ratlineCount: null,
+            pourCount: null,
+            rebuiltPouredCount: null,
+            verifiedAt: row.headlessVerify?.verifiedAt || null,
+            reason: natTsCheck.reason
+          }
+        : rowNativeCls
+          ? pickStricterClassification(rowNativeCls, detailNativeCls, NATIVE_SEVERITY)
+          : detailNativeCls || classifyCaseNativeVerify(null, 'SKIPPED');
 
     const profileName = row.profile || reportJson?.profile || '';
-    const metrics = buildApplicableMetrics(profileName, reportJson, row);
+    const { metrics, metricConflicts, hasMeasuredEvidence, hasKnownProfile } = buildApplicableMetrics(profileName, reportJson, row);
     const rawTiming =
       row.verdicts?.timingAfter ??
       reportJson?.verdicts?.timingAfter ??
       reportJson?.after?.status ??
       null;
-    const detailTimingStatus = reportJson?.verdicts?.timingAfter || reportJson?.after?.status || null;
+    const detailVerdictStatus = reportJson?.verdicts?.timingAfter ?? null;
+    const detailAfterStatus = reportJson?.after?.status ?? null;
     const splitNets = isNonNegInt(reportJson?.after?.splitCrossingNetCount)
       ? reportJson.after.splitCrossingNetCount
       : isNonNegInt(row.splitNets)
@@ -390,17 +504,27 @@ export function buildLiveStatusPayload({
     const tc = classifyTimingStatus(
       { status: rawTiming },
       {
+        identityMismatch: identity.mismatch,
+        missingTimestamp: batch.missingTimestamp,
         batchMismatch: batch.batchMismatch,
-        detailStatus: detailTimingStatus,
+        detailVerdictStatus,
+        detailAfterStatus,
         metrics,
+        metricConflicts,
+        requireEvidence: true,
+        hasProfile: hasKnownProfile,
+        hasDetail: Boolean(reportJson),
+        hasMeasuredEvidence,
         splitCrossingNetCount: splitNets,
         errorCount: errCount,
         disconnectedNetCount: discNets,
-        reason: row.inconclusiveReason || reportJson?.after?.inconclusiveReason || null
+        reason: identity.mismatch
+          ? identity.reason
+          : row.inconclusiveReason || reportJson?.after?.inconclusiveReason || null
       }
     );
 
-    if (caseId === 'case3_lpddr4_crosslayer_trap') {
+    if (caseId === 'case3_lpddr4_crosslayer_trap' && reportJson) {
       case3FlightSkewPs = reportJson?.before?.byteLaneWorstSkewPs ?? null;
     }
 
@@ -810,8 +934,8 @@ const indexHtml = `<!doctype html>
     background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px;
   }
   .v-kpi .k { font-size: 13.5px; color: var(--muted); font-weight: 500; }
-  .v-kpi .v { font-family: var(--num); font-variant-numeric: tabular-nums; font-size: 26px; font-weight: 600; margin: 6px 0 4px; }
-  .v-kpi .s { font-size: 13px; color: var(--muted); }
+  .v-kpi .v { font-family: var(--num); font-variant-numeric: tabular-nums; font-size: 24px; font-weight: 600; line-height: 1.3; margin: 6px 0 4px; word-break: keep-all; overflow-wrap: break-word; }
+  .v-kpi .s { font-size: 13px; color: var(--muted); line-height: 1.45; }
 
   .v-card {
     background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
@@ -1051,7 +1175,8 @@ const indexHtml = `<!doctype html>
           <span class="pill ok" id="eng-pill-timing">时序计算通过</span>
           <span class="pill neutral mob-hide" id="eng-pill-native">EDA 复验待执行</span>
         </div>
-        <div>
+        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+          <button class="btn ghost mob-hide" id="btn-tune-guide" style="padding:5px 10px">调优命令</button>
           <a class="btn ghost" id="btn-open-raw" href="/benchmarks/case3_lpddr4_crosslayer_trap_tuned/ddr-tunepro-report.html" target="_blank" style="padding:5px 10px">独立页面 ↗</a>
         </div>
       </div>
@@ -1132,16 +1257,35 @@ const indexHtml = `<!doctype html>
   </div>
 </dialog>
 
+<!-- Single-Project Tune Command Dialog -->
+<dialog class="clean-dlg" id="tune-dlg">
+  <div class="dlg-head">
+    <h2>生成修改后的 PCB 工程副本</h2>
+    <button class="btn ghost" id="btn-close-tune" aria-label="关闭" style="padding:4px 10px;font-size:18px">×</button>
+  </div>
+  <p class="dlg-sub" id="tune-dlg-sub">工作台「打开工程」默认执行只读分析，不修改源文件。如需生成绕线后的新工程与报告，请在终端执行以下命令：</p>
+  <pre id="tune-cmd-basic" class="mono" style="margin:0 0 12px;padding:12px 14px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);overflow-x:auto;font-size:13px;line-height:1.55;user-select:all"></pre>
+  <p style="margin:0 0 8px;font-size:13.5px;color:var(--text-2)">如需同时在本地嘉立创 EDA 专业版中无头重开并做 DRC / 铺铜复验，请先连接桥接并输出到新目录：</p>
+  <pre id="tune-cmd-verify" class="mono" style="margin:0 0 14px;padding:12px 14px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);overflow-x:auto;font-size:13px;line-height:1.55;user-select:all"></pre>
+  <div class="dlg-foot">
+    <span class="dlg-note" id="tune-copy-msg">输出到独立新目录，保留原工程不变。</span>
+    <div style="display:flex;gap:8px">
+      <button class="btn" id="btn-copy-tune">复制基础命令</button>
+      <button class="btn primary" id="btn-ok-tune">关闭</button>
+    </div>
+  </div>
+</dialog>
+
 <script>
 (() => {
   const CASES = {
-    case3: { caseKey: 'case3_lpddr4_crosslayer_trap', title: '等长不同步', url: '/benchmarks/case3_lpddr4_crosslayer_trap_tuned/ddr-tunepro-report.html' },
-    case2: { caseKey: 'case2_ddr3_tbranch_termination', title: 'T 型分支优化', url: '/benchmarks/case2_ddr3_tbranch_termination_tuned/ddr-tunepro-report.html' },
-    case1: { caseKey: 'case1_ddr3l_flyby_6layer', title: '多组时序优化', url: '/benchmarks/case1_ddr3l_flyby_6layer_tuned/ddr-tunepro-report.html' },
-    case4: { caseKey: 'case4_adversarial_split_congested', title: '布线冲突', url: '/benchmarks/case4_adversarial_split_congested_tuned/ddr-tunepro-report.html' },
-    orangecrab: { caseKey: null, extId: 'orangecrab', title: 'OrangeCrab', url: '/orangecrab_audit.html' },
-    lpddr4: { caseKey: null, extId: 'lpddr4', title: 'Antmicro', url: '/antmicro_lpddr4_audit.html' },
-    butterstick: { caseKey: null, extId: 'butterstick', title: 'ButterStick', url: '/butterstick_r10_audit.html' }
+    case3: { caseKey: 'case3_lpddr4_crosslayer_trap', srcPath: 'examples/case3_lpddr4_crosslayer_trap', outHint: './output/case3-review', title: '等长不同步', url: '/benchmarks/case3_lpddr4_crosslayer_trap_tuned/ddr-tunepro-report.html' },
+    case2: { caseKey: 'case2_ddr3_tbranch_termination', srcPath: 'examples/case2_ddr3_tbranch_termination', outHint: './output/case2-review', title: 'T 型分支优化', url: '/benchmarks/case2_ddr3_tbranch_termination_tuned/ddr-tunepro-report.html' },
+    case1: { caseKey: 'case1_ddr3l_flyby_6layer', srcPath: 'examples/case1_ddr3l_flyby_6layer', outHint: './output/case1-review', title: '多组时序优化', url: '/benchmarks/case1_ddr3l_flyby_6layer_tuned/ddr-tunepro-report.html' },
+    case4: { caseKey: 'case4_adversarial_split_congested', srcPath: 'examples/case4_adversarial_split_congested', outHint: './output/case4-review', title: '布线冲突', url: '/benchmarks/case4_adversarial_split_congested_tuned/ddr-tunepro-report.html' },
+    orangecrab: { caseKey: null, extId: 'orangecrab', srcPath: 'examples/external_orangecrab_r021_ddr3l_repaired', outHint: './output/orangecrab-tuned', title: 'OrangeCrab', url: '/orangecrab_audit.html' },
+    lpddr4: { caseKey: null, extId: 'lpddr4', srcPath: 'examples/external_antmicro_lpddr4', outHint: './output/antmicro-tuned', title: 'Antmicro', url: '/antmicro_lpddr4_audit.html' },
+    butterstick: { caseKey: null, extId: 'butterstick', srcPath: 'examples/external_butterstick_r10_ddr3l', outHint: './output/butterstick-tuned', title: 'ButterStick', url: '/butterstick_r10_audit.html' }
   };
 
   let curPillar = 'demo';
@@ -1185,6 +1329,7 @@ const indexHtml = `<!doctype html>
     const over = actualPs !== null && limitPs !== null && actualPs > limitPs + 0.01;
     const reason = rec.inconclusiveReason || opts.reason || null;
     if (raw === 'NOT_RUN') return { state: 'NOT_RUN', tone: 'neutral', label: '未生成', reason: reason || '尚未生成分析结果' };
+    if (raw === 'INCOMPLETE') return { state: 'INCOMPLETE', tone: 'warn', label: '证据不足', reason: reason || '缺少适用标准或关键实值，请重新生成' };
     if (raw === 'INCONCLUSIVE') {
       return { state: 'INCONCLUSIVE', tone: 'warn', label: '无法判定', reason: reason || '缺少必要参考信号（DQS / CK）' };
     }
@@ -1791,8 +1936,12 @@ const indexHtml = `<!doctype html>
 
       const liveId = 'live_' + data.id;
       const tc = normTiming({ timing: data.timing, timingAfter: data.status });
+      const liveSrcHint = rawPath || '<你的工程目录>';
+      const safeOutSlug = String(data.projectName || 'project').replace(/[^a-zA-Z0-9_-]/g, '-');
       CASES[liveId] = {
         caseKey: null,
+        srcPath: liveSrcHint,
+        outHint: './output/' + safeOutSlug + '-tuned',
         title: data.projectName,
         staticTiming: { text: tc.label, cls: tc.tone, reason: tc.reason },
         staticNative: { text: data.profile + ' · ' + data.ddrNetCount + ' 网', cls: 'accent' },
@@ -1945,7 +2094,7 @@ const indexHtml = `<!doctype html>
       const swB = d.terminationSweepTierB;
       const swObj = ngSweepTier === 'tierB' ? swB : swA;
       const trapDiff = Math.abs(trap.ddrTuneProDeltaT50Ps - trap.ngspiceLosslessDeltaT50Ps).toFixed(1);
-      const flightSkew = (!statusCorrupt && st.case3FlightSkewPs != null) ? Number(st.case3FlightSkewPs).toFixed(2) + ' ps' : '49.26 ps';
+      const flightSkew = (!statusCorrupt && st.case3FlightSkewPs != null) ? Number(st.case3FlightSkewPs).toFixed(2) + ' ps' : '未生成';
 
       const scenRows = (d.scenarios || []).map((s) => {
         const m = ngTier === 'tierA' ? s.tierA_losslessCore : s.tierB_lossyVsLtra;
@@ -1995,8 +2144,8 @@ const indexHtml = `<!doctype html>
       '<div class="v-head"><h1>验证中心</h1><p>独立分列时序计算、格式检查与嘉立创 EDA 原生复验三维度记录，并汇总 ngspice-47 交叉仿真与开源硬件核验结果（DDR-TunePro ' + esc((!statusCorrupt && st.toolVersion) || 'v1.2.1') + '）。</p></div>' +
       corruptBanner +
       '<div class="v-kpis">' +
-        '<div class="v-kpi"><div class="k">格式检查</div><div class="v" data-kpi="format" style="color:' + kpiCol(fmtSummary.tone) + '">' + esc(fmtSummary.label) + '</div><div class="s">' + esc(fmtSummary.detail || fmtSummary.sub || '') + '</div></div>' +
-        '<div class="v-kpi"><div class="k">EDA 原生复验</div><div class="v" data-kpi="native" style="color:' + kpiCol(natSummary.tone) + '">' + esc(natSummary.label) + '</div><div class="s">' + esc(natSummary.detail || natSummary.sub || '') + '</div></div>' +
+        '<div class="v-kpi"><div class="k">格式检查</div><div class="v" data-kpi="format" style="color:' + kpiCol(fmtSummary.tone) + '">' + esc(fmtSummary.kpiLabel || fmtSummary.label) + '</div><div class="s">' + esc(fmtSummary.kpiSub || fmtSummary.detail || fmtSummary.sub || '') + '</div></div>' +
+        '<div class="v-kpi"><div class="k">EDA 原生复验</div><div class="v" data-kpi="native" style="color:' + kpiCol(natSummary.tone) + '">' + esc(natSummary.kpiLabel || natSummary.label) + '</div><div class="s">' + esc(natSummary.kpiSub || natSummary.detail || natSummary.sub || '') + '</div></div>' +
         '<div class="v-kpi"><div class="k">SPICE 最大 t50 差</div><div class="v" style="color:var(--accent)">' + (d ? d.tierA_maxAbsDeltaT50Ps + ' ps' : '—') + '</div><div class="s">' + (d ? d.scenarioCount + ' 通道无损核对照' + (d.generatedAt ? ' · ' + esc(String(d.generatedAt).slice(0, 10)) : '') : '未加载') + '</div></div>' +
         '<div class="v-kpi"><div class="k">开源硬件实板</div><div class="v">' + (extBoards.length ? extBoards.length + ' 块' : '未加载') + '</div><div class="s">' + (extBoards.length ? extBoards.map((b) => esc(b.specLabel)).join(' / ') : '需核验记录文件') + '</div></div>' +
       '</div>' +
@@ -2039,6 +2188,33 @@ const indexHtml = `<!doctype html>
     }
     updateEngPills(activeCaseId);
   }
+
+  // Single-Project Tune Command Dialog
+  const tuneDlg = document.getElementById('tune-dlg');
+  const tuneBasicEl = document.getElementById('tune-cmd-basic');
+  const tuneVerifyEl = document.getElementById('tune-cmd-verify');
+  const tuneCopyMsg = document.getElementById('tune-copy-msg');
+  document.getElementById('btn-tune-guide').addEventListener('click', () => {
+    const cfg = CASES[activeCaseId] || CASES.case3;
+    const src = cfg.srcPath || 'examples/case3_lpddr4_crosslayer_trap';
+    const out = cfg.outHint || './output/case3-review';
+    const quotedSrc = src.indexOf(' ') >= 0 ? '"' + src + '"' : src;
+    tuneBasicEl.textContent = 'node bin/ddr-tunepro.mjs tune ' + quotedSrc + ' --out ' + out;
+    tuneVerifyEl.textContent = 'node bin/ddr-tunepro.mjs tune ' + quotedSrc + ' --out ' + out + '-verified --verify';
+    tuneCopyMsg.textContent = '输出到独立新目录，保留原工程不变。';
+    tuneDlg.showModal();
+  });
+  document.getElementById('btn-close-tune').addEventListener('click', () => tuneDlg.close());
+  document.getElementById('btn-ok-tune').addEventListener('click', () => tuneDlg.close());
+  tuneDlg.addEventListener('click', (e) => { if (e.target === tuneDlg) tuneDlg.close(); });
+  document.getElementById('btn-copy-tune').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(tuneBasicEl.textContent);
+      tuneCopyMsg.textContent = '已复制到剪贴板。';
+    } catch {
+      tuneCopyMsg.textContent = '请手动选中上方命令复制。';
+    }
+  });
 
   // Boot
   initDemo();

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { analyzeProjectFromPath, tuneProjectFromPath } from '../src/index.mjs';
 import {
   CANONICAL_BENCHMARK_CASES,
+  CANONICAL_BENCHMARK_META,
   classifyCaseNativeVerify,
   classifyFormatCheck,
   classifyTimingStatus,
@@ -535,13 +536,14 @@ test('Round-5 P0-3 / P1-1 / P1-3 Template Invariants: 2-row mobile topbar, zoom-
   }
 });
 
-test('Final Audit P0-1: All 7 Verification Fault Probes + Unknown-ID & Cross-Batch Guards on buildLiveStatusPayload', () => {
+test('Final Audit P0-1: All 15 Verification Fault Probes + Unknown-ID & Cross-Batch Guards on buildLiveStatusPayload', () => {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_p01_probes_'));
   try {
     const batchTs = '2026-12-29T02:45:00.000Z';
     const specs = [
       {
         caseId: CANONICAL_BENCHMARK_CASES[0],
+        projectName: CANONICAL_BENCHMARK_META[CANONICAL_BENCHMARK_CASES[0]].projectName,
         profile: 'DDR3L-1600',
         timingAfter: 'PASS',
         byteLaneCount: 2,
@@ -554,6 +556,7 @@ test('Final Audit P0-1: All 7 Verification Fault Probes + Unknown-ID & Cross-Bat
       },
       {
         caseId: CANONICAL_BENCHMARK_CASES[1],
+        projectName: CANONICAL_BENCHMARK_META[CANONICAL_BENCHMARK_CASES[1]].projectName,
         profile: 'DDR3L-1600',
         timingAfter: 'PASS',
         byteLaneCount: 0,
@@ -566,6 +569,7 @@ test('Final Audit P0-1: All 7 Verification Fault Probes + Unknown-ID & Cross-Bat
       },
       {
         caseId: CANONICAL_BENCHMARK_CASES[2],
+        projectName: CANONICAL_BENCHMARK_META[CANONICAL_BENCHMARK_CASES[2]].projectName,
         profile: 'LPDDR4-3200',
         timingAfter: 'PASS',
         byteLaneCount: 1,
@@ -578,6 +582,7 @@ test('Final Audit P0-1: All 7 Verification Fault Probes + Unknown-ID & Cross-Bat
       },
       {
         caseId: CANONICAL_BENCHMARK_CASES[3],
+        projectName: CANONICAL_BENCHMARK_META[CANONICAL_BENCHMARK_CASES[3]].projectName,
         profile: 'DDR4-2400',
         timingAfter: 'FAIL',
         byteLaneCount: 1,
@@ -612,11 +617,14 @@ test('Final Audit P0-1: All 7 Verification Fault Probes + Unknown-ID & Cross-Bat
         JSON.stringify(
           {
             generatedAt: batchTs,
+            projectName: s.projectName,
             profile: s.profile,
             verdicts: { timingAfter: s.timingAfter, nativeVerify: 'PASS' },
             before: { byteLaneWorstSkewPs: s.caseId.includes('case3') ? 49.26 : 30.77 },
             after: {
               status: s.timingAfter,
+              ddrNetCount: 11,
+              evaluatedCheckGroups: 2,
               byteLaneCount: s.byteLaneCount,
               byteLaneWorstSkewPs: s.byteLanePs,
               intraPairWorstSkewPs: 0,
@@ -664,6 +672,7 @@ test('Final Audit P0-1: All 7 Verification Fault Probes + Unknown-ID & Cross-Bat
     assert.equal(pCtrl.formatSummary.label, '4 / 4 通过');
     assert.equal(pCtrl.nativeSummary.state, 'PASSED');
     assert.equal(pCtrl.nativeSummary.label, '4/4 DRC 通过');
+    assert.equal(pCtrl.case3FlightSkewPs, 49.26);
     assert.equal(pCtrl.byCase[CANONICAL_BENCHMARK_CASES[3]].timing.state, 'FAIL');
     assert.equal(pCtrl.byCase[CANONICAL_BENCHMARK_CASES[3]].timing.actualPs, 15.72);
 
@@ -708,17 +717,19 @@ test('Final Audit P0-1: All 7 Verification Fault Probes + Unknown-ID & Cross-Bat
     assert.ok(c4Timing.reason.includes('12'));
     assert.ok(c4Timing.reason.includes('3.72'));
 
-    // 5. missing-case4 -> denominator preserved as 3/4, PARTIAL
+    // 5. missing-case4 -> denominator preserved as 3/4, PARTIAL, crisp KPI main/sub split
     const pMissing = evalProbe('missing-case4', (x) => x.slice(0, 3));
     assert.equal(pMissing.totalBenchmarks, 3);
     assert.equal(pMissing.formatSummary.total, 4);
     assert.equal(pMissing.formatSummary.passed, 3);
     assert.equal(pMissing.formatSummary.state, 'PARTIAL');
-    assert.ok(pMissing.formatSummary.label.includes('3/4'));
+    assert.equal(pMissing.formatSummary.kpiLabel, '3/4 通过');
+    assert.equal(pMissing.formatSummary.kpiSub, '1 例未检查');
     assert.equal(pMissing.nativeSummary.total, 4);
     assert.equal(pMissing.nativeSummary.passed, 3);
     assert.equal(pMissing.nativeSummary.state, 'PARTIAL');
-    assert.ok(pMissing.nativeSummary.label.includes('3/4'));
+    assert.equal(pMissing.nativeSummary.kpiLabel, '3/4 通过');
+    assert.equal(pMissing.nativeSummary.kpiSub, '1 例待执行');
 
     // 6. duplicate-case1 -> INVALID (red) on BOTH formatSummary & nativeSummary
     const pDup = evalProbe('duplicate-case1', (x) => [x[0], x[1], x[2], x[0]]);
@@ -740,21 +751,98 @@ test('Final Audit P0-1: All 7 Verification Fault Probes + Unknown-ID & Cross-Bat
     assert.equal(pPosDrc.nativeSummary.label, '检出 2 项 DRC 违规');
     assert.equal(pPosDrc.nativeSummary.totalDrcViolations, 2);
 
-    // 8. unknown case ID -> INVALID (red)
+    // 8. empty-timing -> Case 3 bare PASS without profile/metrics/detail MUST return INCOMPLETE (证据不足, warn)
+    const pEmptyTiming = evalProbe('empty-timing', (x) => {
+      x[2] = { case: CANONICAL_BENCHMARK_CASES[2], verdicts: { timingAfter: 'PASS' } };
+      return x;
+    });
+    const c3Empty = pEmptyTiming.byCase[CANONICAL_BENCHMARK_CASES[2]].timing;
+    assert.equal(c3Empty.state, 'INCOMPLETE');
+    assert.equal(c3Empty.tone, 'warn');
+    assert.equal(c3Empty.label, '证据不足');
+
+    // 9. after-fail -> same detail file has verdicts.timingAfter=PASS vs after.status=FAIL -> red FAIL (明细内部冲突)
+    const editedDir = path.join(workDir, 'edited-detail');
+    fs.mkdirSync(editedDir, { recursive: true });
+    const c3OrigJson = JSON.parse(fs.readFileSync(baseRows[2].reportHtml.replace(/html$/, 'json'), 'utf8'));
+    c3OrigJson.after.status = 'FAIL';
+    fs.writeFileSync(path.join(editedDir, 'ddr-tunepro-report.json'), JSON.stringify(c3OrigJson, null, 2), 'utf8');
+    fs.writeFileSync(path.join(editedDir, 'ddr-tunepro-report.html'), '<!doctype html>', 'utf8');
+    const pAfterFail = evalProbe('after-fail', (x) => {
+      x[2].reportHtml = 'edited-detail/ddr-tunepro-report.html';
+      return x;
+    });
+    const c3AfterFail = pAfterFail.byCase[CANONICAL_BENCHMARK_CASES[2]].timing;
+    assert.equal(c3AfterFail.state, 'FAIL');
+    assert.equal(c3AfterFail.tone, 'err');
+    assert.equal(c3AfterFail.label, '明细内部冲突');
+    assert.equal(c3AfterFail.contradictory, true);
+
+    // 10. byte-conflict -> summary says 49.26 ps while detail says 0 ps -> red FAIL showing BOTH values
+    const pByteConflict = evalProbe('byte-conflict', (x) => {
+      x[2].byteLanePs = '49.26 -> 49.26';
+      return x;
+    });
+    const c3Byte = pByteConflict.byCase[CANONICAL_BENCHMARK_CASES[2]].timing;
+    assert.equal(c3Byte.state, 'FAIL');
+    assert.equal(c3Byte.tone, 'err');
+    assert.equal(c3Byte.label, '摘要与明细数值冲突');
+    assert.ok(c3Byte.reason.includes('49.26'));
+    assert.ok(c3Byte.reason.includes('0.00'));
+
+    // 11. unknown-native -> status='UNKNOWN' with ok=true MUST NOT promote to PASS -> INVALID (red)
+    const pUnkNative = evalProbe('unknown-native', (x) => {
+      x[0].headlessVerify.status = 'UNKNOWN';
+      return x;
+    });
+    assert.equal(pUnkNative.byCase[CANONICAL_BENCHMARK_CASES[0]].native.state, 'INVALID');
+    assert.equal(pUnkNative.byCase[CANONICAL_BENCHMARK_CASES[0]].native.tone, 'err');
+    assert.equal(pUnkNative.nativeSummary.state, 'INVALID');
+    assert.equal(pUnkNative.nativeSummary.tone, 'err');
+
+    // 12. wrong-detail -> Case 3 points to Case 1 detail & lacks generatedAt -> INVALID (red)
+    const pWrongDetail = evalProbe('wrong-detail', (x) => {
+      x[2].reportHtml = x[0].reportHtml;
+      delete x[2].generatedAt;
+      return x;
+    });
+    assert.equal(pWrongDetail.byCase[CANONICAL_BENCHMARK_CASES[2]].timing.state, 'INVALID');
+    assert.equal(pWrongDetail.byCase[CANONICAL_BENCHMARK_CASES[2]].format.state, 'INVALID');
+    assert.equal(pWrongDetail.byCase[CANONICAL_BENCHMARK_CASES[2]].native.state, 'INVALID');
+    assert.equal(pWrongDetail.nativeSummary.state, 'INVALID');
+
+    // 13. stale-detail -> Case 3 generatedAt=2000-01-01 mismatches detail -> INVALID (red)
+    const pStaleDetail = evalProbe('stale-detail', (x) => {
+      x[2].generatedAt = '2000-01-01T00:00:00.000Z';
+      return x;
+    });
+    assert.equal(pStaleDetail.byCase[CANONICAL_BENCHMARK_CASES[2]].timing.state, 'INVALID');
+    assert.equal(pStaleDetail.byCase[CANONICAL_BENCHMARK_CASES[2]].format.state, 'INVALID');
+    assert.equal(pStaleDetail.byCase[CANONICAL_BENCHMARK_CASES[2]].native.state, 'INVALID');
+    assert.equal(pStaleDetail.nativeSummary.state, 'INVALID');
+
+    // 14. stale-row -> Case 3 headlessVerify.verifiedAt=2000-01-01 disagrees with batch/detail -> INVALID (red)
+    const pStaleRow = evalProbe('stale-row', (x) => {
+      x[2].headlessVerify.verifiedAt = '2000-01-01T00:00:00.000Z';
+      return x;
+    });
+    assert.equal(pStaleRow.byCase[CANONICAL_BENCHMARK_CASES[2]].native.state, 'INVALID');
+    assert.equal(pStaleRow.byCase[CANONICAL_BENCHMARK_CASES[2]].native.tone, 'err');
+    assert.equal(pStaleRow.nativeSummary.state, 'INVALID');
+    assert.equal(pStaleRow.nativeSummary.tone, 'err');
+
+    // 15. lost-case3 -> Case 3 absent -> case3FlightSkewPs is null (never hardcoded 49.26), 3/4 PARTIAL
+    const pLostC3 = evalProbe('lost-case3', (x) => x.filter((_, i) => i !== 2));
+    assert.equal(pLostC3.case3FlightSkewPs, null);
+    assert.equal(pLostC3.formatSummary.state, 'PARTIAL');
+    assert.equal(pLostC3.nativeSummary.state, 'PARTIAL');
+
+    // 16. unknown case ID -> INVALID (red)
     const pUnknown = evalProbe('unknown-id', (x) => [...x.slice(0, 3), { ...x[3], case: 'case99_unknown' }]);
     assert.equal(pUnknown.suiteIntegrity.ok, false);
     assert.deepEqual(pUnknown.suiteIntegrity.unknownCaseIds, ['case99_unknown']);
     assert.equal(pUnknown.formatSummary.state, 'INVALID');
     assert.equal(pUnknown.nativeSummary.state, 'INVALID');
-
-    // 9. cross-batch timestamp mismatch -> refuses stale detail stitching (INVALID)
-    const pBatch = evalProbe('cross-batch', (x) => {
-      x[0].generatedAt = '2026-12-29T03:30:00.000Z';
-      return x;
-    });
-    assert.equal(pBatch.byCase[CANONICAL_BENCHMARK_CASES[0]].timing.state, 'INVALID');
-    assert.equal(pBatch.byCase[CANONICAL_BENCHMARK_CASES[0]].format.state, 'INVALID');
-    assert.equal(pBatch.byCase[CANONICAL_BENCHMARK_CASES[0]].native.state, 'INVALID');
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
@@ -795,6 +883,21 @@ test('Final Audit P0-1/P0-2: Browser Verify & Demo Recorder Pre-Flight Guards + 
     const recOut = `${rRec.stdout}\n${rRec.stderr}`;
     assert.ok(recOut.includes('npm run benchmarks:run'), 'Recorder pre-flight must list benchmarks:run');
     assert.ok(recOut.includes('npm run external:reports'), 'Recorder pre-flight must list external:reports');
+
+    // Single-project tune CLI command creates standalone output directory + report without modifying source
+    const tuneOut = path.join(emptyOut, 'case3-review');
+    const rTune = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'bin/ddr-tunepro.mjs'), 'tune', path.join(REPO_ROOT, 'examples/case3_lpddr4_crosslayer_trap'), '--out', tuneOut],
+      { encoding: 'utf8' }
+    );
+    assert.equal(rTune.status, 0, `Single-project tune CLI failed: ${rTune.stderr}`);
+    assert.ok(fs.existsSync(path.join(tuneOut, 'lpddr4-crosslayer-trap.eprj3')), 'Tune CLI must emit new .eprj3 manifest');
+    assert.ok(fs.existsSync(path.join(tuneOut, 'ddr-tunepro-report.html')), 'Tune CLI must emit HTML report');
+    const tuneJson = JSON.parse(rTune.stdout.slice(rTune.stdout.indexOf('{')));
+    assert.equal(tuneJson.verdicts.timingAfter, 'PASS');
+    assert.equal(tuneJson.after.byteLaneWorstSkewPs, 0);
+    assert.equal(rTune.stdout.includes('undefined/undefined'), false);
   } finally {
     fs.rmSync(emptyOut, { recursive: true, force: true });
   }
