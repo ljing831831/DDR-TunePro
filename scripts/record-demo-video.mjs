@@ -355,74 +355,103 @@ window.runEncode = async () => {
     await Promise.all(needed.slice(i, i + 8).map((idx) => loadImage(idx)));
   }
 
-  const mime = MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.640028')
-    ? 'video/mp4;codecs=avc1.640028'
-    : MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.42E01E')
-      ? 'video/mp4;codecs=avc1.42E01E'
-      : 'video/mp4';
-
-  const stream = canvas.captureStream(FPS);
-  const chunks = [];
-  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4200000 });
-  rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
-  const stopped = new Promise((resolve) => { rec.onstop = resolve; });
-
-  // Draw initial frame before starting recorder
+  // Warmup paint & MediaRecorder pipeline (prevents Chrome cold-start 0-byte quirk)
   if (TIMELINE[0].card) drawTitleCard(TIMELINE[0].card);
-  rec.start(500);
-
-  const totalMs = TIMELINE.reduce((s, item) => s + item.durationMs, 0);
-  let elapsedMs = 0;
-  let prevImg = null;
-  const startWall = performance.now();
-
-  for (let i = 0; i < TIMELINE.length; i++) {
-    const item = TIMELINE[i];
-    const segStartMs = elapsedMs;
-    const segEndMs = elapsedMs + item.durationMs;
-    const curImg = item.frameIdx != null ? imgCache.get(item.frameIdx) : null;
-    const fadeMs = item.fadeMs || 0;
-
-    while (true) {
-      const nowElapsed = performance.now() - startWall;
-      if (nowElapsed >= segEndMs) break;
-      const localMs = Math.max(0, nowElapsed - segStartMs);
-      const prog = Math.min(1, nowElapsed / totalMs);
-
-      if (item.card) {
-        drawTitleCard(item.card);
-        if (fadeMs > 0 && localMs < fadeMs) {
-          ctx.fillStyle = 'rgba(10, 20, 32, ' + (1 - localMs / fadeMs).toFixed(3) + ')';
-          ctx.fillRect(0, 0, W, H);
-        }
-        drawOverlay(item.chapter, item.subtitle, prog);
-      } else if (curImg) {
-        if (fadeMs > 0 && localMs < fadeMs && prevImg) {
-          ctx.drawImage(prevImg, 0, 0, W, H);
-          ctx.save();
-          ctx.globalAlpha = localMs / fadeMs;
-          ctx.drawImage(curImg, 0, 0, W, H);
-          ctx.restore();
-        } else {
-          ctx.drawImage(curImg, 0, 0, W, H);
-        }
-        drawOverlay(item.chapter, item.subtitle, prog);
-      }
-      await new Promise((r) => setTimeout(r, Math.round(1000 / FPS)));
-    }
-    if (curImg) prevImg = curImg;
-    elapsedMs = segEndMs;
+  {
+    const wStream = canvas.captureStream(FPS);
+    const wRec = new MediaRecorder(wStream, { mimeType: 'video/mp4', videoBitsPerSecond: 1000000 });
+    const wStop = new Promise((r) => { wRec.onstop = r; });
+    wRec.start(150);
+    await new Promise((r) => setTimeout(r, 300));
+    wRec.stop();
+    await wStop;
   }
 
-  // Ensure final clean frame holds briefly
-  await new Promise((r) => setTimeout(r, 250));
-  rec.stop();
-  await stopped;
+  const candidates = [
+    'video/mp4',
+    'video/mp4;codecs=avc1.42001f',
+    'video/mp4;codecs=vp9'
+  ].filter((m) => MediaRecorder.isTypeSupported(m));
 
-  const blob = new Blob(chunks, { type: mime });
-  const up = await fetch('/upload-mp4', { method: 'POST', body: blob });
+  const totalMs = TIMELINE.reduce((s, item) => s + item.durationMs, 0);
+  let finalBlob = null;
+  let finalMime = '';
+
+  for (const mime of candidates) {
+    const stream = canvas.captureStream(FPS);
+    const chunks = [];
+    const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4200000 });
+    rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+    const stopped = new Promise((resolve) => { rec.onstop = resolve; });
+
+    if (TIMELINE[0].card) drawTitleCard(TIMELINE[0].card);
+    rec.start(1000);
+
+    let elapsedMs = 0;
+    let prevImg = null;
+    let lastReportSec = -10;
+    const startWall = performance.now();
+
+    for (let i = 0; i < TIMELINE.length; i++) {
+      const item = TIMELINE[i];
+      const segStartMs = elapsedMs;
+      const segEndMs = elapsedMs + item.durationMs;
+      const curImg = item.frameIdx != null ? imgCache.get(item.frameIdx) : null;
+      const fadeMs = item.fadeMs || 0;
+
+      while (true) {
+        const nowElapsed = performance.now() - startWall;
+        if (nowElapsed >= segEndMs) break;
+        const localMs = Math.max(0, nowElapsed - segStartMs);
+        const prog = Math.min(1, nowElapsed / totalMs);
+
+        if (item.card) {
+          drawTitleCard(item.card);
+          if (fadeMs > 0 && localMs < fadeMs) {
+            ctx.fillStyle = 'rgba(10, 20, 32, ' + (1 - localMs / fadeMs).toFixed(3) + ')';
+            ctx.fillRect(0, 0, W, H);
+          }
+          drawOverlay(item.chapter, item.subtitle, prog);
+        } else if (curImg) {
+          if (fadeMs > 0 && localMs < fadeMs && prevImg) {
+            ctx.drawImage(prevImg, 0, 0, W, H);
+            ctx.save();
+            ctx.globalAlpha = localMs / fadeMs;
+            ctx.drawImage(curImg, 0, 0, W, H);
+            ctx.restore();
+          } else {
+            ctx.drawImage(curImg, 0, 0, W, H);
+          }
+          drawOverlay(item.chapter, item.subtitle, prog);
+        }
+
+        const curSec = Math.floor(nowElapsed / 1000);
+        if (curSec >= lastReportSec + 15) {
+          lastReportSec = curSec;
+          fetch('/progress?sec=' + curSec + '&total=' + Math.round(totalMs / 1000) + '&chunks=' + chunks.length).catch(() => {});
+        }
+        await new Promise((r) => setTimeout(r, Math.round(1000 / FPS)));
+      }
+      if (curImg) prevImg = curImg;
+      elapsedMs = segEndMs;
+    }
+
+    await new Promise((r) => setTimeout(r, 350));
+    rec.stop();
+    await stopped;
+
+    const blob = new Blob(chunks, { type: rec.mimeType || mime });
+    if (blob.size > 50000) {
+      finalBlob = blob;
+      finalMime = rec.mimeType || mime;
+      break;
+    }
+  }
+
+  if (!finalBlob) throw new Error('MediaRecorder produced 0 bytes for all candidate MP4 codecs');
+  const up = await fetch('/upload-mp4', { method: 'POST', body: finalBlob });
   const upJson = await up.json();
-  return { mime, bytes: blob.size, totalSec: +(totalMs / 1000).toFixed(1), ...upJson };
+  return { mime: finalMime, bytes: finalBlob.size, totalSec: +(totalMs / 1000).toFixed(1), ...upJson };
 };
 </script>
 </body>
@@ -732,6 +761,13 @@ async function main() {
         res.end(buf);
         return;
       }
+      if (req.url?.startsWith('/progress')) {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        console.log(`[Encoder] ${u.searchParams.get('sec')}s / ${u.searchParams.get('total')}s (chunks=${u.searchParams.get('chunks')})`);
+        res.writeHead(200);
+        res.end('ok');
+        return;
+      }
       if (req.url === '/upload-mp4' && req.method === 'POST') {
         const ws = fs.createWriteStream(outPath);
         req.on('data', (chunk) => { uploadedBytes += chunk.length; });
@@ -752,37 +788,25 @@ async function main() {
     await new Promise((resolve) => recSrv.listen(0, '127.0.0.1', resolve));
     const recPort = recSrv.address().port;
 
-    const encTab = await chrome.newTab();
-    await encTab.cdp.setViewport(W, H);
-    await encTab.cdp.goto(`http://127.0.0.1:${recPort}/encoder`, 500);
-    const encRes = await encTab.cdp.evalJs(`window.runEncode()`);
+    // Reuse the SAME foreground active tab so Chrome never throttles captureStream / setTimeout!
+    await cdp.goto(`http://127.0.0.1:${recPort}/encoder`, 500);
+    const encRes = await cdp.evalJs(`window.runEncode()`);
 
-    // Verify the generated MP4 actually decodes in a real <video> element!
-    const verifyRes = await encTab.cdp.evalJs(`(async () => {
-      const resp = await fetch('/verify-video');
-      return resp.status;
-    })()`).catch(() => null);
-
-    // Quick video metadata self-check by serving the saved MP4 back to Chrome <video>
-    encTab.cdp.close();
-    cdp.close();
-
-    // Verify saved MP4 metadata via fresh <video> probe
+    // Verify saved MP4 decodes cleanly in Chrome <video> and capture 4 decoded frame previews
     const verifySrv = http.createServer((req, res) => {
       if (req.url === '/v.mp4') {
         const stat = fs.statSync(outPath);
-        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': stat.size });
+        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': stat.size, 'Accept-Ranges': 'bytes' });
         fs.createReadStream(outPath).pipe(res);
       } else {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end('<!doctype html><video id="v" muted src="/v.mp4" preload="auto"></video>');
+        res.end('<!doctype html><body style="margin:0;background:#000"><video id="v" muted src="/v.mp4" preload="auto" style="width:1600px;height:900px;display:block"></video></body>');
       }
     });
     await new Promise((resolve) => verifySrv.listen(0, '127.0.0.1', resolve));
     const vPort = verifySrv.address().port;
-    const vTab = await chrome.newTab();
-    await vTab.cdp.goto(`http://127.0.0.1:${vPort}/`, 800);
-    const meta = await vTab.cdp.evalJs(`new Promise((resolve) => {
+    await cdp.goto(`http://127.0.0.1:${vPort}/`, 900);
+    const meta = await cdp.evalJs(`new Promise((resolve) => {
       const v = document.getElementById('v');
       const done = () => resolve({
         readyState: v.readyState,
@@ -794,7 +818,23 @@ async function main() {
       v.addEventListener('loadedmetadata', done, { once: true });
       setTimeout(done, 4000);
     })`);
-    vTab.cdp.close();
+    const previewDir = path.join(path.dirname(outPath), 'video_preview_frames');
+    fs.mkdirSync(previewDir, { recursive: true });
+    const previewShots = [];
+    for (const sec of [2, 16, 52, 92]) {
+      await cdp.evalJs(`new Promise((resolve) => {
+        const v = document.getElementById('v');
+        v.onseeked = () => resolve(true);
+        v.currentTime = Math.min(Math.max(0, (v.duration || 100) - 1), ${sec});
+        setTimeout(() => resolve(false), 2000);
+      })`);
+      await sleep(180);
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      const shotPath = path.join(previewDir, `decoded_${String(sec).padStart(3, '0')}s.png`);
+      fs.writeFileSync(shotPath, Buffer.from(data, 'base64'));
+      previewShots.push(shotPath);
+    }
+    cdp.close();
     await new Promise((resolve) => verifySrv.close(resolve));
 
     console.log(JSON.stringify({
@@ -804,7 +844,7 @@ async function main() {
       capturedFrames: frames.length,
       encodeResult: encRes,
       videoDecodeCheck: meta,
-      verifyRes
+      previewShots
     }, null, 2));
   } finally {
     if (chrome) await chrome.shutdown();
