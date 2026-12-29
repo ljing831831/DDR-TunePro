@@ -1,0 +1,90 @@
+{
+  "name": "lpddr4-crosslayer-trap",
+  "owner_uuid": "ddrtunepro0000000000000000000001",
+  "creator_uuid": "ddrtunepro0000000000000000000001",
+  "created_at": "2026-12-27 12:00:00",
+  "updated_at": "2026-12-27 12:00:00",
+  "modifier_uuid": "ddrtunepro0000000000000000000001",
+  "content": "Case 3: 6-Layer LPDDR4-3200 Cross-Layer Equal-Length Velocity Trap (0.00mm geometric delta, ~65ps hidden physical skew)",
+  "archive": false,
+  "cbb_project": 0,
+  "thumb": "",
+  "ticket": 1,
+  "g_ticket": 1,
+  "boards": [],
+  "block_symbol_attrs_groups": {},
+  "default_sheet": "",
+  "branch_uuid": "",
+  "pcb_count": 1,
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "579e42801ab840aa": {
+        "uuid": "579e42801ab840aa",
+        "title": "Board1",
+        "zIndex": 1
+      }
+    },
+    "schematics": {
+      "027e9cf6f4998453": {
+        "uuid": "027e9cf6f4998453",
+        "name": "Schematic1",
+        "board": "",
+        "source": "",
+        "version": "1795665623096",
+        "updateTime": 1795665623096
+      }
+    },
+    "sheets": {
+      "b96318863f6190d3": {
+        "uuid": "b96318863f6190d3",
+        "title": "DDR_Sheet1",
+        "schematic_uuid": "027e9cf6f4998453",
+        "zIndex": 1,
+        "source": "",
+        "version": "1795665623096",
+        "updateTime": 1795665623096
+      }
+    },
+    "pcbs": {
+      "6b094e4a70f80b71": {
+        "uuid": "6b094e4a70f80b71",
+        "title": "PCB1",
+        "board": "579e42801ab840aa",
+        "parent_uuid": "",
+        "source": "",
+        "version": "1795665623096",
+        "updateTime": 1795665623096
+      }
+    },
+    "panels": {},
+    "blockSymbols": {},
+    "owner": {
+      "uuid": "ddrtunepro0000000000000000000001"
+    },
+    "simSchematics": {},
+    "simulations": {}
+  },
+  "config": {
+    "defaultSheet": "",
+    "settings": {
+      "UNIVERSAL": {
+        "dataType": "UNIVERSAL",
+        "data": {
+          "allowLibRename": true,
+          "defaultNetName": true,
+          "wireMultipleNet": true,
+          "netFlagCrossLayerConnection": true,
+          "netLabelCrossPageConnection": true,
+          "busGenerateNetClass": true,
+          "relevanceDisplayRow": "SINGLE",
+          "relevanceBelongSchPage": "NAME",
+          "relevanceLocation": "ZONE",
+          "multipartCrossLayer": true,
+          "nonElectronicAddIntoBom": false,
+          "nonElectronicUpdatePcb": false
+        }
+      }
+    }
+  }
+}

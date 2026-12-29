@@ -1,0 +1,496 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { analyzeProjectFromPath, tuneProjectFromPath } from '../src/index.mjs';
+import {
+  classifyCaseNativeVerify,
+  classifyFormatCheck,
+  classifyTimingStatus,
+  summarizeExternalBoardAudit,
+  summarizeSuiteFormatCheck,
+  summarizeSuiteNativeVerify
+} from '../src/report/verification-status.mjs';
+import { buildLiveStatusPayload, createWorkbenchServer } from '../src/workbench/server.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+function makeTempHtml(name) {
+  return path.join(os.tmpdir(), `ddrtune_rep_${name}_${Date.now()}_${Math.random().toString(16).slice(2, 6)}.html`);
+}
+
+function extractEmbeddedData(html) {
+  const m = html.match(/<script id="ddr-data" type="application\/json">([\s\S]*?)<\/script>/);
+  assert.ok(m, 'HTML report must contain embedded ddr-data JSON');
+  return JSON.parse(m[1]);
+}
+
+test('Generic Read-Only Reports: never leak preset DDR3L/production-board copy onto LPDDR4 or DDR4 boards', () => {
+  const cases = [
+    { dir: 'case3_lpddr4_crosslayer_trap', expectedProfile: 'LPDDR4-3200', expectAddrCmd: false, expectByteLane: true },
+    { dir: 'case2_ddr3_tbranch_termination', expectedProfile: 'DDR3L-1600', expectAddrCmd: true, expectByteLane: false },
+    { dir: 'case4_adversarial_split_congested', expectedProfile: 'DDR4-2400', expectAddrCmd: false, expectByteLane: true }
+  ];
+
+  for (const c of cases) {
+    const htmlPath = makeTempHtml(c.dir);
+    try {
+      analyzeProjectFromPath(path.join(REPO_ROOT, 'examples', c.dir), {
+        profile: 'auto',
+        reportHtmlPath: htmlPath
+      });
+      const html = fs.readFileSync(htmlPath, 'utf8');
+      assert.equal(html.includes('真实 6 层 DDR3L 量产板'), false, `${c.dir} read-only report must NOT contain preset DDR3L production-board text`);
+      assert.equal(html.includes('OrangeCrab'), false, `${c.dir} read-only report must NOT leak OrangeCrab name`);
+      // Font stack must NOT end with bare monospace before Chinese sans-serif (anti-NSimSun regression)
+      const monoDecl = html.match(/--mono:\s*([^;]+);/);
+      assert.ok(monoDecl, 'Report CSS must define --mono variable');
+      assert.equal(/\bmonospace\b/.test(monoDecl[1]), false, '--mono must not use bare monospace which causes Windows NSimSun CJK fallback');
+
+      const data = extractEmbeddedData(html);
+      assert.equal(data.meta.hasTuning, false);
+      assert.equal(data.meta.profile.name, c.expectedProfile);
+      assert.equal(data.applicability.addrCmd, c.expectAddrCmd);
+      assert.equal(data.applicability.byteLane, c.expectByteLane);
+    } finally {
+      if (fs.existsSync(htmlPath)) fs.rmSync(htmlPath, { force: true });
+    }
+  }
+});
+
+test('4-State Native Verification Classifier: cleanly separates NOT_RUN, UNAVAILABLE, PASSED, and FAILED (3 PASS + 1 DRC FAIL)', () => {
+  // 1. All skipped -> NOT_RUN
+  const skipped = [1, 2, 3, 4].map(() => classifyCaseNativeVerify(null, 'SKIPPED'));
+  assert.equal(skipped[0].state, 'NOT_RUN');
+  assert.equal(skipped[0].tone, 'neutral');
+  const sumNotRun = summarizeSuiteNativeVerify(skipped);
+  assert.equal(sumNotRun.state, 'NOT_RUN');
+  assert.equal(sumNotRun.label, '待执行');
+
+  // 2. Bridge offline -> UNAVAILABLE
+  const offline = [1, 2, 3, 4].map(() => classifyCaseNativeVerify({ status: 'BRIDGE_OFFLINE', ok: false }));
+  assert.equal(offline[0].state, 'UNAVAILABLE');
+  assert.equal(offline[0].tone, 'warn');
+  const sumOffline = summarizeSuiteNativeVerify(offline);
+  assert.equal(sumOffline.state, 'UNAVAILABLE');
+  assert.equal(sumOffline.label, '环境不可用（EDA 未连接）');
+
+  // 3. All pass -> PASSED
+  const allPass = [1, 2, 3, 4].map(() => classifyCaseNativeVerify({ status: 'PASS', ok: true, drcCount: 0, ratlineCount: 0 }));
+  const sumPass = summarizeSuiteNativeVerify(allPass);
+  assert.equal(sumPass.state, 'PASSED');
+  assert.equal(sumPass.tone, 'ok');
+  assert.equal(sumPass.label, '4/4 DRC 通过');
+
+  // 4. Simulated mixed failure (3 PASS + 1 FAIL with 2 DRC errors) -> MUST report FAILED in red, NEVER UNAVAILABLE or NOT_RUN!
+  const mixed = [
+    classifyCaseNativeVerify({ status: 'PASS', ok: true, drcCount: 0, ratlineCount: 0 }),
+    classifyCaseNativeVerify({ status: 'PASS', ok: true, drcCount: 0, ratlineCount: 0 }),
+    classifyCaseNativeVerify({ status: 'PASS', ok: true, drcCount: 0, ratlineCount: 0 }),
+    classifyCaseNativeVerify({ status: 'DRC_FAILED', ok: false, drcCount: 2, ratlineCount: 0 })
+  ];
+  assert.equal(mixed[3].state, 'FAILED');
+  assert.equal(mixed[3].tone, 'err');
+  assert.equal(mixed[3].label, '检出 2 项 DRC 违规');
+  const sumFail = summarizeSuiteNativeVerify(mixed);
+  assert.equal(sumFail.state, 'FAILED');
+  assert.equal(sumFail.tone, 'err');
+  assert.equal(sumFail.label, '检出 2 项 DRC 违规');
+  assert.equal(sumFail.totalDrcViolations, 2);
+
+  // 5. Partial copper rebuild failure -> FAILED
+  const partialPour = classifyCaseNativeVerify({ status: 'COPPER_REBUILD_INCOMPLETE', ok: false, drcCount: 0, ratlineCount: 0 });
+  assert.equal(partialPour.state, 'FAILED');
+  assert.equal(partialPour.tone, 'err');
+
+  // 6. Contradictory ok:true with drcCount>0 or corrupt record -> MUST report FAILED (red), never green!
+  const contradict = classifyCaseNativeVerify({ status: 'PASS', ok: true, drcCount: 2, ratlineCount: 0 });
+  assert.equal(contradict.state, 'FAILED');
+  assert.equal(contradict.tone, 'err');
+  const corrupt = classifyCaseNativeVerify('corrupted-string');
+  assert.equal(corrupt.state, 'FAILED');
+  assert.equal(corrupt.tone, 'err');
+});
+
+test('Round-5 P0-1: Unified Timing + Format + External Board Audit Classifiers (no binary fallbacks, denominator preserved)', () => {
+  // Timing: INCONCLUSIVE must NEVER collapse to 存在时序超限
+  const tInc = classifyTimingStatus({ status: 'INCONCLUSIVE' }, { reason: '缺少 DQS0_P' });
+  assert.equal(tInc.state, 'INCONCLUSIVE');
+  assert.equal(tInc.tone, 'warn');
+  assert.equal(tInc.label, '无法判定');
+  assert.ok(tInc.reason.includes('DQS0_P'));
+
+  // Timing: Compensated-but-still-over-budget counterexample (15.72 ps > 12 ps) even if marked PASS -> FAIL!
+  const tOver = classifyTimingStatus({ status: 'PASS' }, { actualPs: 15.72, limitPs: 12 });
+  assert.equal(tOver.state, 'FAIL');
+  assert.equal(tOver.tone, 'err');
+  assert.equal(tOver.contradictory, true);
+  assert.ok(tOver.reason.includes('3.72'));
+
+  // Format: ok:false must NEVER collapse to 未检查
+  const fFail = classifyFormatCheck({ ok: false, errorCount: 3 });
+  assert.equal(fFail.state, 'FAILED');
+  assert.equal(fFail.tone, 'err');
+  assert.equal(fFail.label, '格式检查失败（3 处错误）');
+
+  // Format contradiction (ok:true with errorCount>0) -> FAILED
+  const fContra = classifyFormatCheck({ ok: true, errorCount: 2 });
+  assert.equal(fContra.state, 'FAILED');
+  assert.equal(fContra.tone, 'err');
+
+  // Format suite aggregates: preserve denominator & never green on partial/failed
+  const sumFmtFail = summarizeSuiteFormatCheck([
+    classifyFormatCheck({ ok: true, errorCount: 0 }),
+    classifyFormatCheck({ ok: true, errorCount: 0 }),
+    classifyFormatCheck({ ok: true, errorCount: 0 }),
+    classifyFormatCheck({ ok: false, errorCount: 3 })
+  ]);
+  assert.equal(sumFmtFail.state, 'FAILED');
+  assert.equal(sumFmtFail.tone, 'err');
+  assert.equal(sumFmtFail.label, '3/4 通过，1 例失败');
+
+  const sumFmtPartial = summarizeSuiteFormatCheck([
+    classifyFormatCheck({ ok: true, errorCount: 0 }),
+    classifyFormatCheck({ ok: true, errorCount: 0 }),
+    classifyFormatCheck({ ok: true, errorCount: 0 }),
+    classifyFormatCheck(null)
+  ]);
+  assert.equal(sumFmtPartial.state, 'PARTIAL');
+  assert.equal(sumFmtPartial.tone, 'warn');
+  assert.equal(sumFmtPartial.label, '3/4 通过，1 例未检查');
+
+  // External board audit reading from real REPAIR_AUDIT.json files (zero hardcoded strings)
+  const livePayload = buildLiveStatusPayload();
+  assert.equal(Array.isArray(livePayload.externalBoards), true);
+  assert.equal(livePayload.externalBoards.length, 3);
+  const oc = livePayload.externalBoards.find((b) => b.id === 'orangecrab');
+  const am = livePayload.externalBoards.find((b) => b.id === 'lpddr4');
+  const bs = livePayload.externalBoards.find((b) => b.id === 'butterstick');
+  assert.equal(oc?.format?.label, '8/8 0 错误');
+  assert.equal(am?.format?.label, '5/5 0 错误');
+  assert.equal(bs?.format?.state, 'PARTIAL');
+  assert.ok(bs?.format?.label.includes('PCB 0 错'));
+  const missingExt = summarizeExternalBoardAudit(null);
+  assert.equal(missingExt.available, false);
+  assert.equal(missingExt.format.label, '未核验');
+});
+
+test('Case 3 Spotlight & Signal Propagation Paths: exact 0.00mm pre-tuning planar match and +8.32mm timed extension', () => {
+  const outDir = path.join(os.tmpdir(), `ddrtune_spot_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`);
+  try {
+    const res = tuneProjectFromPath(path.join(REPO_ROOT, 'examples', 'case3_lpddr4_crosslayer_trap'), {
+      outDir,
+      verifyNative: false,
+      reportHtml: true
+    });
+    const html = fs.readFileSync(res.reportHtmlPath, 'utf8');
+    const data = extractEmbeddedData(html);
+    assert.equal(data.crossLayerTrap.detected, true);
+    assert.equal(data.crossLayerTrap.planarSpreadMm, 0);
+    assert.equal(data.crossLayerTrap.planarSampleMm, 45.72);
+    assert.ok(data.crossLayerTrap.fastAddedPlanarMm > 8 && data.crossLayerTrap.fastAddedPlanarMm < 8.6);
+    assert.ok(data.spotlight, 'Case 3 must build spotlight contrasting pair');
+    assert.equal(data.spotlight.defaultSpotlightOn, true);
+    assert.equal(data.spotlight.beforePaths.length, 2);
+    assert.equal(data.spotlight.afterPaths.length, 2);
+    const bDelta = Math.abs(data.spotlight.beforePaths[1].totalPs - data.spotlight.beforePaths[0].totalPs);
+    const aDelta = Math.abs(data.spotlight.afterPaths[1].totalPs - data.spotlight.afterPaths[0].totalPs);
+    assert.ok(bDelta > 45, `Before pulse paths must differ by >45 ps, got ${bDelta}`);
+    assert.ok(aDelta < 0.5, `After pulse paths must synchronize within 0.5 ps, got ${aDelta}`);
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('Blind Generalization — Net-Name Permutation (DQ0<->DQ4 Swap): hero & spotlight select true fast net without hardcoding', () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_swap_'));
+  const srcCopy = path.join(workRoot, 'case3_swapped');
+  const outDir = path.join(workRoot, 'out_tuned');
+  try {
+    fs.cpSync(path.join(REPO_ROOT, 'examples', 'case3_lpddr4_crosslayer_trap'), srcCopy, { recursive: true });
+    const pcbPath = path.join(srcCopy, 'pcb', 'PCB1.epcb2');
+    let pcbText = fs.readFileSync(pcbPath, 'utf8');
+    // Swap DQ0 <-> DQ4 net names while keeping physical geometry & layers 100% identical
+    pcbText = pcbText.replace(/"DQ0"/g, '"__TMP_DQ__"').replace(/"DQ4"/g, '"DQ0"').replace(/"__TMP_DQ__"/g, '"DQ4"');
+    fs.writeFileSync(pcbPath, pcbText, 'utf8');
+
+    const res = tuneProjectFromPath(srcCopy, { outDir, verifyNative: false, reportHtml: true });
+    assert.equal(res.verdicts.timingAfter, 'PASS');
+    const html = fs.readFileSync(res.reportHtmlPath, 'utf8');
+    const data = extractEmbeddedData(html);
+
+    assert.equal(data.crossLayerTrap.detected, true);
+    // After swap, DQ0 is now on the SLOW inner layer (~320.08 ps), so fastNet MUST NOT be DQ0!
+    assert.notEqual(data.crossLayerTrap.fastNet, 'DQ0', 'Must not hardcode DQ0 as fast net when DQ0 is on slow layer');
+    assert.ok(data.crossLayerTrap.fastAddedPlanarMm > 8.0, `Expected >8 mm extension on true fast net, got ${data.crossLayerTrap.fastAddedPlanarMm}`);
+    assert.ok(data.spotlight && data.spotlight.beforePaths.length === 2 && data.spotlight.afterPaths.length === 2);
+    const bDelta = Math.abs(data.spotlight.beforePaths[1].totalPs - data.spotlight.beforePaths[0].totalPs);
+    const aDelta = Math.abs(data.spotlight.afterPaths[1].totalPs - data.spotlight.afterPaths[0].totalPs);
+    assert.ok(bDelta > 45, `Swapped beforePaths must reflect ~49 ps skew, got ${bDelta}`);
+    assert.ok(aDelta < 0.5, `Swapped afterPaths must converge within 0.5 ps, got ${aDelta}`);
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test('Blind Generalization — Byte-Lane Renaming (LANE2: DQ16..23, DQS2, DM2): detects trap & converges cleanly', () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_lane2_'));
+  const srcCopy = path.join(workRoot, 'case3_lane2');
+  const outDir = path.join(workRoot, 'out_tuned');
+  try {
+    fs.cpSync(path.join(REPO_ROOT, 'examples', 'case3_lpddr4_crosslayer_trap'), srcCopy, { recursive: true });
+    const pcbPath = path.join(srcCopy, 'pcb', 'PCB1.epcb2');
+    let pcbText = fs.readFileSync(pcbPath, 'utf8');
+    for (let i = 0; i <= 7; i++) {
+      pcbText = pcbText.replace(new RegExp(`"DQ${i}"`, 'g'), `"DQ${i + 16}"`);
+    }
+    pcbText = pcbText
+      .replace(/"DQS0_P"/g, '"DQS2_P"')
+      .replace(/"DQS0_N"/g, '"DQS2_N"')
+      .replace(/"DM0"/g, '"DM2"');
+    fs.writeFileSync(pcbPath, pcbText, 'utf8');
+
+    const res = tuneProjectFromPath(srcCopy, { outDir, verifyNative: false, reportHtml: true });
+    assert.equal(res.verdicts.timingAfter, 'PASS');
+    const html = fs.readFileSync(res.reportHtmlPath, 'utf8');
+    const data = extractEmbeddedData(html);
+    assert.equal(data.crossLayerTrap.detected, true);
+    assert.equal(data.crossLayerTrap.laneKey, 'LANE2');
+    assert.ok(data.crossLayerTrap.fastAddedPlanarMm > 8.0);
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test('Case 4 Non-Zero Residual & Group Context: never rewrites 0.28 ps to 0.00 ps and discloses whole-lane violation', () => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_c4_'));
+  try {
+    const res = tuneProjectFromPath(path.join(REPO_ROOT, 'examples', 'case4_adversarial_split_congested'), {
+      outDir,
+      overwrite: true,
+      verifyNative: false,
+      reportHtml: true
+    });
+    const html = fs.readFileSync(res.reportHtmlPath, 'utf8');
+    const data = extractEmbeddedData(html);
+    assert.ok(data.spotlight?.groupContext, 'Case 4 spotlight must attach whole-group violation context');
+    assert.equal(data.spotlight.groupContext.groupStillViolating, true);
+    assert.ok(data.spotlight.groupContext.groupAfterWorstSkewPs > 12);
+    // Ensure non-zero delta (< 0.5 ps) is NOT rewritten to literal "时差 0.00 ps"
+    assert.equal(html.includes('deltaPs < 0.5\n                ? '), false);
+    assert.ok(html.includes('已达同步容差'), 'Report must preserve exact non-zero tolerance readout');
+    assert.ok(html.includes('整组最大偏斜仍为'), 'Report must disclose whole-group residual skew');
+    // Ensure pause-then-zoom bug is fixed (never falls back to maxT when paused)
+    assert.equal(html.includes('state.pulsePlaying ? Math.min(maxT, state.pulseClockPs) : maxT'), false);
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('5-Corner Manufacturing Tolerance & Silicon PVT Sensitivity: physical Z0 & delay monotonicity', () => {
+  const res = analyzeProjectFromPath(path.join(REPO_ROOT, 'examples', 'case2_ddr3_tbranch_termination'), {
+    profile: 'auto',
+    sensitivity: true
+  });
+  assert.ok(res.sensitivity, 'Sensitivity report must be produced');
+  assert.equal(res.sensitivity.corners.length, 5);
+  assert.ok(res.sensitivity.impedanceEnvelope.length >= 1);
+  const byId = Object.fromEntries(res.sensitivity.corners.map((c) => [c.id, c]));
+  assert.ok(byId.fast_low_er.eye.t50DelayPs < byId.slow_high_er.eye.t50DelayPs, 'Fast/low-er corner must arrive earlier than slow/high-er corner');
+  assert.ok(byId.er_minus_10.eye.t50DelayPs < byId.er_plus_10.eye.t50DelayPs, 'er -10% must propagate faster than er +10%');
+  assert.ok(byId.fast_low_er.eye.overshootPct >= byId.slow_high_er.eye.overshootPct, 'Lower driver Zdrv + higher Z0 fast corner must have >= overshoot vs slow corner');
+});
+
+test('External Real Hardware #2 — Antmicro LPDDR4 Testbed (6-Layer SO-DIMM, Apache-2.0)', () => {
+  const dir = path.join(REPO_ROOT, 'examples', 'external_antmicro_lpddr4');
+  const res = analyzeProjectFromPath(dir, { profile: 'LPDDR4-3200', sensitivity: true });
+  assert.equal(res.analysisPublic.stackup.layers.length, 6);
+  assert.equal(res.analysisPublic.summary.ddrNetCount, 35);
+  assert.equal(res.analysisPublic.summary.byteLaneCount, 2);
+  assert.equal(res.analysisPublic.summary.disconnectedNetCount, 0);
+  assert.ok(res.analysisPublic.summary.intraPairWorstSkewPs < 1.0);
+  assert.ok(res.analysisPublic.summary.byteLaneWorstSkewPs < 2.0);
+  assert.ok(res.analysisPublic.nets.some((n) => n.sourceDesignator === 'J1'), 'Must launch LPDDR4 nets from SO-DIMM edge connector J1');
+  const audit = JSON.parse(fs.readFileSync(path.join(dir, 'REPAIR_AUDIT.json'), 'utf8'));
+  assert.equal(audit.invariants.ddrTimingSummaryIdentical, true);
+  assert.equal(audit.nativeVerify.formatChecks.every((f) => f.ok && f.errorCount === 0), true);
+});
+
+test('External Real Hardware #3 — ButterStick r1.0 (8-Layer Dual-Chip DDR3L, CERN OHL-S v2)', () => {
+  const dir = path.join(REPO_ROOT, 'examples', 'external_butterstick_r10_ddr3l');
+  const res = analyzeProjectFromPath(dir, { profile: 'DDR3L-1600', sensitivity: false });
+  assert.equal(res.analysisPublic.stackup.layers.length, 8);
+  assert.equal(res.analysisPublic.summary.ddrNetCount, 55);
+  assert.equal(res.analysisPublic.summary.byteLaneCount, 2);
+  assert.equal(res.analysisPublic.summary.disconnectedNetCount, 0);
+  assert.equal(res.analysisPublic.summary.splitCrossingNetCount, 0);
+  const flyByCount = res.analysisPublic.nets.filter((n) => n.topologyType === 'FLY_BY').length;
+  assert.ok(flyByCount >= 40, `Expected >=40 dual-chip Fly-by nets across U11/U12, got ${flyByCount}`);
+  const audit = JSON.parse(fs.readFileSync(path.join(dir, 'REPAIR_AUDIT.json'), 'utf8'));
+  assert.equal(audit.invariants.ddrTimingSummaryIdentical, true);
+  const pcbFmt = audit.nativeVerify.formatChecks.find((f) => f.file.endsWith('PCB1.epcb2'));
+  assert.equal(pcbFmt?.ok, true);
+  assert.equal(pcbFmt?.errorCount, 0);
+});
+
+test('Tracked Workbench Server (src/workbench/server.mjs): 3-pillar shell, real /api/demo-data, Esc dialogs, & live local/upload analysis APIs', async () => {
+  const srv = createWorkbenchServer();
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const idx = await fetch(`${base}/`);
+    assert.equal(idx.status, 200);
+    const idxHtml = await idx.text();
+    assert.ok(idxHtml.includes('交互演示'), 'Workbench must expose 交互演示 pillar');
+    assert.ok(idxHtml.includes('工程分析'), 'Workbench must expose 工程分析 pillar');
+    assert.ok(idxHtml.includes('验证中心'), 'Workbench must expose 验证中心 pillar');
+    assert.ok(idxHtml.includes('打开工程'), 'Workbench must expose concise 打开工程 trigger');
+    assert.ok(idxHtml.includes('<dialog class="clean-dlg" id="open-dlg">'), 'Open project modal must use native <dialog> supporting Esc close');
+    assert.ok(idxHtml.includes('OrangeCrab') && idxHtml.includes('Antmicro') && idxHtml.includes('ButterStick'));
+
+    // Verify 100% data-driven Interactive Demo endpoint reads real Case 3 model output
+    const demoRes = await fetch(`${base}/api/demo-data`);
+    assert.equal(demoRes.status, 200);
+    const demo = await demoRes.json();
+    if (demo.available) {
+      assert.ok(demo.beforeSkewPs > 45);
+      assert.ok(demo.afterSkewPs < 0.5);
+      assert.ok(demo.spotlight?.beforePaths?.length === 2 && demo.spotlight?.afterPaths?.length === 2);
+    }
+
+    // Verify local-path read-only analysis API
+    const postRes = await fetch(`${base}/api/analyze-local`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectPath: 'examples/external_antmicro_lpddr4', profile: 'LPDDR4-3200' })
+    });
+    assert.equal(postRes.status, 200);
+    const body = await postRes.json();
+    assert.equal(body.ddrNetCount, 35);
+    assert.equal(body.profile, 'LPDDR4-3200');
+    assert.ok(body.reportUrl.startsWith('/live-report/'));
+
+    const repRes = await fetch(`${base}${body.reportUrl}`);
+    assert.equal(repRes.status, 200);
+    const repHtml = await repRes.text();
+    const repData = extractEmbeddedData(repHtml);
+    assert.equal(repData.meta.profile.name, 'LPDDR4-3200');
+    assert.equal(repData.sensitivity?.corners?.length, 5);
+    assert.equal(repHtml.includes('OrangeCrab'), false);
+    // Verify UI/UX architecture invariants in generated HTML report
+    assert.ok(repHtml.includes('scroll-margin-top: 74px'), 'Report sections must set scroll-margin-top so sticky header never occludes headings');
+    assert.ok(repHtml.includes('id="pcb-view-seg"'), 'Report must expose unified single PCB view switcher');
+    assert.equal(repHtml.includes('id="pulse-phase-seg"'), false, 'Report must NOT contain duplicate pulse-bar view switcher');
+
+    // Verify file-upload single-board read-only analysis API
+    const pcbContent = fs.readFileSync(path.join(REPO_ROOT, 'examples/case3_lpddr4_crosslayer_trap/pcb/PCB1.epcb2'), 'utf8');
+    const upRes = await fetch(`${base}/api/analyze-upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: 'case3_blind.epcb2', content: pcbContent, profile: 'LPDDR4-3200' })
+    });
+    assert.equal(upRes.status, 200);
+    const upBody = await upRes.json();
+    assert.equal(upBody.ddrNetCount, 11);
+    assert.ok(upBody.reportUrl.startsWith('/live-report/'));
+
+    // Round-5 P0-2: Open-Project strict validation (never append .epcb2 to .eprj3, zero temp paths/English leaks)
+    assert.ok(idxHtml.includes('accept=".epcb2"'), 'File picker must restrict accept to .epcb2');
+    assert.equal(idxHtml.includes('accept=".epcb2,.eprj3"'), false, 'File picker must NOT accept .eprj3');
+    assert.equal(idxHtml.includes('Math.abs(ds.at - ds.fastArrivePs) < 0.05'), false, 'P1-2 FSM must NOT use timestamp equality rewind');
+
+    const manifestTxt = fs.readFileSync(path.join(REPO_ROOT, 'examples/case3_lpddr4_crosslayer_trap/lpddr4-crosslayer-trap.eprj3'), 'utf8');
+    const rejManifest = await fetch(`${base}/api/analyze-upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: 'lpddr4-crosslayer-trap.eprj3', content: manifestTxt, profile: 'auto' })
+    });
+    assert.equal(rejManifest.status, 400);
+    const rejManifestBody = await rejManifest.json();
+    assert.equal(rejManifestBody.error, '请粘贴完整工程目录，或选择 pcb 文件夹中的 .epcb2 文件。');
+    assert.equal(/Temp|ddrtune_upload_|DOCHEAD|\.eprj3\.epcb2/i.test(rejManifestBody.error), false);
+
+    const rejWrongExt = await fetch(`${base}/api/analyze-upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: 'notes.txt', content: 'plain text', profile: 'auto' })
+    });
+    assert.equal(rejWrongExt.status, 400);
+    const rejWrongBody = await rejWrongExt.json();
+    assert.equal(/Temp|ddrtune_upload_|DOCHEAD/i.test(rejWrongBody.error), false);
+
+    const rejEmpty = await fetch(`${base}/api/analyze-upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: 'empty.epcb2', content: '   ', profile: 'auto' })
+    });
+    assert.equal(rejEmpty.status, 400);
+
+    const rejBadDir = await fetch(`${base}/api/analyze-local`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectPath: 'examples/nonexistent_dir_round5', profile: 'auto' })
+    });
+    assert.equal(rejBadDir.status, 400);
+    const rejBadDirBody = await rejBadDir.json();
+    assert.equal(/[A-Za-z]:\\|ENOENT/i.test(rejBadDirBody.error), false);
+
+    // Chinese path with spaces must analyze cleanly
+    const cnDir = path.join(os.tmpdir(), `DDR测试 含空格路径_${Date.now()}`);
+    fs.cpSync(path.join(REPO_ROOT, 'examples/case3_lpddr4_crosslayer_trap'), cnDir, { recursive: true });
+    try {
+      const cnRes = await fetch(`${base}/api/analyze-local`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectPath: cnDir, profile: 'auto' })
+      });
+      assert.equal(cnRes.status, 200);
+      const cnBody = await cnRes.json();
+      assert.equal(cnBody.ddrNetCount, 11);
+      assert.equal(cnBody.profile, 'LPDDR4-3200');
+    } finally {
+      fs.rmSync(cnDir, { recursive: true, force: true });
+    }
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test('Round-5 P0-3 / P1-1 / P1-3 Template Invariants: 2-row mobile topbar, zoom-br, Case 4 blocked locate, and dual-subplot sweep', () => {
+  const out2 = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_r5_c2_'));
+  const out4 = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_r5_c4_'));
+  try {
+    const r2 = tuneProjectFromPath(path.join(REPO_ROOT, 'examples/case2_ddr3_tbranch_termination'), {
+      outDir: out2,
+      overwrite: true,
+      verifyNative: false,
+      reportHtml: true
+    });
+    const h2 = fs.readFileSync(r2.reportHtmlPath, 'utf8');
+    assert.ok(h2.includes('data-subplot="overshoot"'), 'Case 2 trend chart must render separate overshoot subplot');
+    assert.ok(h2.includes('data-subplot="score"'), 'Case 2 trend chart must render separate score subplot');
+    assert.ok(h2.includes('role="radiogroup"'), 'Termination sweep must provide keyboard-accessible candidate picker');
+    assert.ok(h2.includes('改线及端接联合优化'), 'Case 2 must explicitly disclose baseline vs joint optimization conditions');
+    assert.ok(h2.includes('pcb-zoom-br'), 'Zoom buttons must move to bottom-right away from top-left net pills');
+    assert.equal(h2.includes('pcb-zoom-tl'), false, 'Old top-left overlapping zoom buttons must be removed');
+    assert.ok(h2.includes('grid-template-columns: repeat(5'), 'Standalone mobile topbar must use 2-row layout exposing all 5 nav links');
+
+    const r4 = tuneProjectFromPath(path.join(REPO_ROOT, 'examples/case4_adversarial_split_congested'), {
+      outDir: out4,
+      overwrite: true,
+      verifyNative: false,
+      reportHtml: true
+    });
+    const h4 = fs.readFileSync(r4.reportHtmlPath, 'utf8');
+    assert.ok(h4.includes('locate-blocked-btn'), 'Case 4 must render direct blocked-net locate buttons');
+    assert.ok(h4.includes('定位受阻网络'), 'Case 4 must expose primary 定位受阻网络 action');
+    assert.ok(h4.includes('超出限值'), 'Case 4 must elevate whole-group excess as primary conclusion');
+  } finally {
+    fs.rmSync(out2, { recursive: true, force: true });
+    fs.rmSync(out4, { recursive: true, force: true });
+  }
+});

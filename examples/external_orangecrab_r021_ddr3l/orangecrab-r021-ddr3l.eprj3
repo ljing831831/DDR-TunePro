@@ -1,0 +1,223 @@
+{
+  "name": "orangecrab-r021-ddr3l",
+  "owner_uuid": "fd54288a94705e8f5bd933db2c22eb07",
+  "creator_uuid": "fd54288a94705e8f5bd933db2c22eb07",
+  "created_at": "2026-12-27 21:18:47",
+  "updated_at": "2026-12-27 21:18:48",
+  "modifier_uuid": "fd54288a94705e8f5bd933db2c22eb07",
+  "content": "",
+  "archive": false,
+  "cbb_project": 0,
+  "thumb": "",
+  "ticket": 1,
+  "g_ticket": 1,
+  "boards": [],
+  "block_symbol_attrs_groups": {},
+  "default_sheet": "",
+  "branch_uuid": "",
+  "pcb_count": 1,
+  "format": "folder",
+  "profile": {
+    "boards": {
+      "20d558c52f4c50a6": {
+        "uuid": "20d558c52f4c50a6",
+        "title": "Board1",
+        "zIndex": 1
+      }
+    },
+    "schematics": {
+      "5019b58be6f3c988": {
+        "uuid": "5019b58be6f3c988",
+        "name": "OrangeCrab",
+        "board": "20d558c52f4c50a6",
+        "source": "",
+        "version": "1798377527747",
+        "updateTime": 1798377527747
+      },
+      "f53b9799147fd26b": {
+        "uuid": "f53b9799147fd26b",
+        "name": "FPGA",
+        "board": "20d558c52f4c50a6",
+        "source": "",
+        "version": "1798377527761",
+        "updateTime": 1798377527761
+      },
+      "32172b4341f20c93": {
+        "uuid": "32172b4341f20c93",
+        "name": "IO",
+        "board": "20d558c52f4c50a6",
+        "source": "",
+        "version": "1798377527807",
+        "updateTime": 1798377527807
+      },
+      "146b355b4d9aba1e": {
+        "uuid": "146b355b4d9aba1e",
+        "name": "DRAM",
+        "board": "20d558c52f4c50a6",
+        "source": "",
+        "version": "1798377527841",
+        "updateTime": 1798377527841
+      },
+      "e844185e2580fd8f": {
+        "uuid": "e844185e2580fd8f",
+        "name": "SDMMC",
+        "board": "20d558c52f4c50a6",
+        "source": "",
+        "version": "1798377527864",
+        "updateTime": 1798377527864
+      },
+      "7771e35f226f3edf": {
+        "uuid": "7771e35f226f3edf",
+        "name": "POWER",
+        "board": "20d558c52f4c50a6",
+        "source": "",
+        "version": "1798377527873",
+        "updateTime": 1798377527873
+      },
+      "c30cfc83b261bbcc": {
+        "uuid": "c30cfc83b261bbcc",
+        "name": "DECOUPLING",
+        "board": "20d558c52f4c50a6",
+        "source": "",
+        "version": "1798377527888",
+        "updateTime": 1798377527888
+      }
+    },
+    "sheets": {
+      "9da2cf4ffbc99bb6": {
+        "uuid": "9da2cf4ffbc99bb6",
+        "title": "OrangeCrab",
+        "schematic_uuid": "5019b58be6f3c988",
+        "zIndex": 1,
+        "source": "",
+        "version": "1798377527749",
+        "updateTime": 1798377527749
+      },
+      "d10f248912b786e1": {
+        "uuid": "d10f248912b786e1",
+        "title": "FPGA",
+        "schematic_uuid": "f53b9799147fd26b",
+        "zIndex": 1,
+        "source": "",
+        "version": "1798377527762",
+        "updateTime": 1798377527762
+      },
+      "a766aeca9ae35205": {
+        "uuid": "a766aeca9ae35205",
+        "title": "IO",
+        "schematic_uuid": "32172b4341f20c93",
+        "zIndex": 1,
+        "source": "",
+        "version": "1798377527809",
+        "updateTime": 1798377527809
+      },
+      "1c1288f9074a4b91": {
+        "uuid": "1c1288f9074a4b91",
+        "title": "DRAM",
+        "schematic_uuid": "146b355b4d9aba1e",
+        "zIndex": 1,
+        "source": "",
+        "version": "1798377527842",
+        "updateTime": 1798377527842
+      },
+      "7b5f568a40c844fb": {
+        "uuid": "7b5f568a40c844fb",
+        "title": "SDMMC",
+        "schematic_uuid": "e844185e2580fd8f",
+        "zIndex": 1,
+        "source": "",
+        "version": "1798377527866",
+        "updateTime": 1798377527866
+      },
+      "46c693cfafbdcd63": {
+        "uuid": "46c693cfafbdcd63",
+        "title": "POWER",
+        "schematic_uuid": "7771e35f226f3edf",
+        "zIndex": 1,
+        "source": "",
+        "version": "1798377527874",
+        "updateTime": 1798377527874
+      },
+      "123a20ea6d2ecd3f": {
+        "uuid": "123a20ea6d2ecd3f",
+        "title": "DECOUPLING",
+        "schematic_uuid": "c30cfc83b261bbcc",
+        "zIndex": 1,
+        "source": "",
+        "version": "1798377527890",
+        "updateTime": 1798377527890
+      }
+    },
+    "pcbs": {
+      "b818bea68ebdb7ab": {
+        "uuid": "b818bea68ebdb7ab",
+        "title": "PCB1",
+        "board": "20d558c52f4c50a6",
+        "parent_uuid": "",
+        "source": "",
+        "version": "1798377527898",
+        "updateTime": 1798377527898
+      }
+    },
+    "panels": {},
+    "blockSymbols": {
+      "3e4734536853bbc2": {
+        "uuid": "3e4734536853bbc2",
+        "title": "FPGA",
+        "docType": 17,
+        "source": "",
+        "version": "1798377527756",
+        "updateTime": 1798377527756
+      },
+      "35287da403b8444b": {
+        "uuid": "35287da403b8444b",
+        "title": "IO",
+        "docType": 17,
+        "source": "",
+        "version": "1798377527756",
+        "updateTime": 1798377527756
+      },
+      "3fc0b695b2467c15": {
+        "uuid": "3fc0b695b2467c15",
+        "title": "DRAM",
+        "docType": 17,
+        "source": "",
+        "version": "1798377527756",
+        "updateTime": 1798377527756
+      },
+      "39952ce68751a259": {
+        "uuid": "39952ce68751a259",
+        "title": "SDMMC",
+        "docType": 17,
+        "source": "",
+        "version": "1798377527756",
+        "updateTime": 1798377527756
+      },
+      "bdfcc37e9276655f": {
+        "uuid": "bdfcc37e9276655f",
+        "title": "POWER",
+        "docType": 17,
+        "source": "",
+        "version": "1798377527756",
+        "updateTime": 1798377527756
+      },
+      "074c1f77c5ad095d": {
+        "uuid": "074c1f77c5ad095d",
+        "title": "DECOUPLING",
+        "docType": 17,
+        "source": "",
+        "version": "1798377527756",
+        "updateTime": 1798377527756
+      }
+    },
+    "owner": {
+      "uuid": "fd54288a94705e8f5bd933db2c22eb07"
+    },
+    "simSchematics": {},
+    "simulations": {}
+  },
+  "config": {
+    "defaultSheet": "",
+    "settings": {}
+  }
+}
