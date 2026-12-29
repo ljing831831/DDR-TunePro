@@ -63,13 +63,30 @@ Commands:
     --overwrite                               Allow refreshing an existing DDR-TunePro output folder
     --no-patch-termination                    Keep schematic termination resistors read-only (advisory only)
     --verify                                  Run live headless lceda-pro format validate + copper rebuild + DRC + ratlines
+    --strict-verify                           Exit non-zero (code 2) if --verify does not achieve native PASS
     --no-html                                 Skip HTML report generation
   verify <projectPath>                        Run lceda-pro format validate + live headless DRC & ratlines signoff
   sensitivity <projectPath> [--profile auto]  Run 5-corner PCB fabrication (er/H/W) & silicon PVT (Zdrv) sensitivity sweep
-  benchmark [--verify] [--out <dir>] [--overwrite]  Run analyze -> tune -> verify across all 4 built-in DDR benchmarks
+  benchmark [--verify] [--strict-verify] [--out <dir>] [--overwrite]  Run analyze -> tune -> verify across all 4 built-in DDR benchmarks
   serve [--port 18765] [--host 127.0.0.1]     Launch local interactive engineering workbench & blind local-board analyzer
   mcp                                         Start stdio JSON-RPC 2.0 MCP Server for AI Agent integration
 `);
+}
+
+function formatNativeVerifySummary(hv) {
+  if (!hv || typeof hv !== 'object') return 'SKIPPED';
+  const status = hv.status || 'UNKNOWN';
+  const parts = [];
+  if (hv.drcState != null) parts.push(`drcState=${hv.drcState}`);
+  if (hv.drcCount != null) parts.push(`DRC=${hv.drcCount}`);
+  if (hv.ratlineCount != null) parts.push(`Ratlines=${hv.ratlineCount}`);
+  if (hv.rebuiltPouredCount != null && hv.pourCount != null) {
+    parts.push(`Pours=${hv.rebuiltPouredCount}/${hv.pourCount}`);
+  }
+  if (parts.length > 0) return `${status} (${parts.join(', ')})`;
+  if (status === 'BRIDGE_OFFLINE') return 'BRIDGE_OFFLINE (本地嘉立创 EDA 桥接未连接)';
+  if (status === 'CLI_NOT_FOUND') return 'CLI_NOT_FOUND (未检测到本地 lceda-pro CLI)';
+  return hv.reason ? `${status} (${hv.reason})` : status;
 }
 
 function main() {
@@ -189,8 +206,8 @@ function main() {
       stackup: flags.stackup || null,
       netRules,
       applyTerminationPatch: !flags['no-patch-termination'],
-      checkFormat: Boolean(flags.verify || flags['check-format']),
-      verifyNative: Boolean(flags.verify),
+      checkFormat: Boolean(flags.verify || flags['strict-verify'] || flags['check-format']),
+      verifyNative: Boolean(flags.verify || flags['strict-verify']),
       reportHtml: !flags['no-html']
     });
     console.log(
@@ -216,12 +233,12 @@ function main() {
             ? {
                 status: res.headlessVerify.status,
                 ok: res.headlessVerify.ok,
-                drcState: res.headlessVerify.drcState,
-                drcCount: res.headlessVerify.drcCount,
-                ratlineCount: res.headlessVerify.ratlineCount,
-                copperRebuilt: res.headlessVerify.copperRebuilt,
-                pourCount: res.headlessVerify.pourCount,
-                rebuiltPouredCount: res.headlessVerify.rebuiltPouredCount
+                drcState: res.headlessVerify.drcState ?? null,
+                drcCount: res.headlessVerify.drcCount ?? null,
+                ratlineCount: res.headlessVerify.ratlineCount ?? null,
+                copperRebuilt: res.headlessVerify.copperRebuilt ?? null,
+                pourCount: res.headlessVerify.pourCount ?? null,
+                rebuiltPouredCount: res.headlessVerify.rebuiltPouredCount ?? null
               }
             : null
         },
@@ -229,6 +246,9 @@ function main() {
         2
       )
     );
+    if (flags['strict-verify'] && !(res.headlessVerify?.status === 'PASS' && res.headlessVerify?.ok === true)) {
+      process.exit(2);
+    }
     return;
   }
 
@@ -260,7 +280,7 @@ function main() {
         outDir: dst,
         overwrite: Boolean(flags.overwrite || !flags.out),
         checkFormat: true,
-        verifyNative: Boolean(flags.verify),
+        verifyNative: Boolean(flags.verify || flags['strict-verify']),
         reportHtml: true
       });
       const pair = res.pairedEyeComparisons[0] || null;
@@ -293,14 +313,15 @@ function main() {
               verifiedAt: res.headlessVerify.verifiedAt || null
             }
           : null,
-        nativeVerify: res.headlessVerify
-          ? `${res.headlessVerify.status} (drcState=${res.headlessVerify.drcState}, DRC=${res.headlessVerify.drcCount}, Ratlines=${res.headlessVerify.ratlineCount}, Pours=${res.headlessVerify.rebuiltPouredCount}/${res.headlessVerify.pourCount})`
-          : 'SKIPPED',
+        nativeVerify: formatNativeVerifySummary(res.headlessVerify),
         reportHtml: res.reportHtmlPath
       });
     }
     fs.writeFileSync(path.join(outRoot, 'benchmark-summary.json'), JSON.stringify(summaryRows, null, 2) + '\n', 'utf8');
     console.log(JSON.stringify(summaryRows, null, 2));
+    if (flags['strict-verify'] && summaryRows.some((r) => !(r.headlessVerify?.status === 'PASS' && r.headlessVerify?.ok === true))) {
+      process.exit(2);
+    }
     return;
   }
 
