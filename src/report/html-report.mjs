@@ -707,25 +707,27 @@ function buildReportData(payload) {
   const inconclusiveViolation = (cur.violations || []).find((v) =>
     /INCONCLUSIVE|MISSING|NO_DDR|DQS|CK|REFERENCE/i.test(String(v.code || v.message || ''))
   );
-  const timingActualPs = applicability.byteLane
-    ? cur.summary.byteLaneWorstSkewPs
-    : applicability.addrCmd
-      ? cur.summary.addrCmdWorstSkewPs
-      : applicability.tBranch
-        ? cur.summary.tBranchWorstAsymPs
-        : null;
-  const timingLimitPs = applicability.byteLane
-    ? budgets.byteLaneDqToDqsMaxPs
-    : applicability.addrCmd
-      ? budgets.addrCmdToCkMaxPs
-      : applicability.tBranch
-        ? budgets.tBranchAsymMaxPs
-        : null;
+  const timingMetrics = [];
+  if (applicability.byteLane) {
+    timingMetrics.push({ name: '字节组 DQ↔DQS', actualPs: cur.summary.byteLaneWorstSkewPs, limitPs: budgets.byteLaneDqToDqsMaxPs });
+  }
+  if (applicability.intraPair) {
+    timingMetrics.push({ name: '差分对内偏斜', actualPs: cur.summary.intraPairWorstSkewPs, limitPs: budgets.intraPairMaxPs });
+  }
+  if (applicability.addrCmd) {
+    timingMetrics.push({ name: '地址相对 CK', actualPs: cur.summary.addrCmdWorstSkewPs, limitPs: budgets.addrCmdToCkMaxPs });
+  }
+  if (applicability.tBranch) {
+    timingMetrics.push({ name: 'T 分支两臂时差', actualPs: cur.summary.tBranchWorstAsymPs, limitPs: budgets.tBranchAsymMaxPs });
+  }
   const timingClassified = classifyTimingStatus(
     { status: resolvedVerdicts.timingAfter },
     {
-      actualPs: timingActualPs,
-      limitPs: timingLimitPs,
+      detailStatus: cur.summary.status,
+      metrics: timingMetrics,
+      splitCrossingNetCount: cur.summary.splitCrossingNetCount ?? 0,
+      errorCount: cur.summary.errorCount ?? 0,
+      disconnectedNetCount: cur.summary.disconnectedNetCount ?? 0,
       reason: inconclusiveViolation?.message || null
     }
   );
@@ -769,14 +771,14 @@ function buildReportData(payload) {
     headlessVerify: headlessVerify
       ? {
           status: headlessVerify.status,
-          ok: Boolean(headlessVerify.ok),
-          drcState: headlessVerify.drcState || null,
+          ok: headlessVerify.ok,
+          drcState: headlessVerify.drcState ?? null,
           drcCount: headlessVerify.drcCount ?? null,
           ratlineCount: headlessVerify.ratlineCount ?? null,
           pourCount: headlessVerify.pourCount ?? null,
           rebuiltPouredCount: headlessVerify.rebuiltPouredCount ?? null,
-          verifiedAt: headlessVerify.verifiedAt || null,
-          reason: headlessVerify.reason || null
+          verifiedAt: headlessVerify.verifiedAt ?? null,
+          reason: headlessVerify.reason ?? null
         }
       : null,
     violations: cur.violations || [],

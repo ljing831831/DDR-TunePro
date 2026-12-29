@@ -5,13 +5,16 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
+  CANONICAL_BENCHMARK_CASES,
   classifyCaseNativeVerify,
   classifyFormatCheck,
   classifyTimingStatus,
+  isNonNegInt,
   summarizeExternalBoardAudit,
   summarizeSuiteFormatCheck,
   summarizeSuiteNativeVerify
 } from '../report/verification-status.mjs';
+import { JEDEC_PROFILES, resolveJedecProfile } from '../ddr/jedec-profiles.mjs';
 import { analyzeProjectFromPath } from '../index.mjs';
 import { generateHtmlReport } from '../report/html-report.mjs';
 
@@ -108,7 +111,78 @@ function sanitizeUserErrorMessage(err) {
   return '工程解析失败，请确认输入为有效的嘉立创 EDA 专业版工程目录或 .epcb2 文件。';
 }
 
-export function buildDemoPayload({ outputRoot = defaultOutputRoot } = {}) {
+function parseArrowAfterPs(str) {
+  if (typeof str === 'number' && Number.isFinite(str)) return str;
+  if (typeof str !== 'string') return null;
+  const parts = str.split('->');
+  const raw = (parts.length > 1 ? parts[parts.length - 1] : parts[0]).replace(/ps/gi, '').trim();
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function checkSameBatch(summaryGeneratedAt, detailGeneratedAt) {
+  if (!summaryGeneratedAt || !detailGeneratedAt) return { sameBatch: true, batchMismatch: false };
+  const t1 = Date.parse(summaryGeneratedAt);
+  const t2 = Date.parse(detailGeneratedAt);
+  if (!Number.isFinite(t1) || !Number.isFinite(t2)) {
+    const mismatch = String(summaryGeneratedAt) !== String(detailGeneratedAt);
+    return { sameBatch: !mismatch, batchMismatch: mismatch };
+  }
+  const mismatch = Math.abs(t1 - t2) > 5000;
+  return { sameBatch: !mismatch, batchMismatch: mismatch };
+}
+
+function buildApplicableMetrics(profileName, reportJson, row) {
+  const prof =
+    (profileName && JEDEC_PROFILES[profileName]) ||
+    (profileName ? resolveJedecProfile(profileName) : null);
+  const bud = prof?.budgetsPs || {};
+  const after = reportJson?.after || null;
+  const metrics = [];
+
+  const byteVal =
+    typeof after?.byteLaneWorstSkewPs === 'number'
+      ? after.byteLaneWorstSkewPs
+      : parseArrowAfterPs(row?.byteLanePs);
+  const intraVal =
+    typeof after?.intraPairWorstSkewPs === 'number'
+      ? after.intraPairWorstSkewPs
+      : parseArrowAfterPs(row?.intraPairPs);
+  const addrVal =
+    typeof after?.addrCmdWorstSkewPs === 'number'
+      ? after.addrCmdWorstSkewPs
+      : parseArrowAfterPs(row?.addrCmdPs);
+  const tbVal =
+    typeof after?.tBranchWorstAsymPs === 'number'
+      ? after.tBranchWorstAsymPs
+      : parseArrowAfterPs(row?.tBranchAsymPs);
+
+  if (byteVal !== null && ((after?.byteLaneCount ?? 0) > 0 || byteVal > 0)) {
+    metrics.push({ name: '字节组 DQ↔DQS', actualPs: byteVal, limitPs: bud.byteLaneDqToDqsMaxPs ?? null });
+  }
+  if (intraVal !== null && intraVal > 0) {
+    metrics.push({ name: '差分对内偏斜', actualPs: intraVal, limitPs: bud.intraPairMaxPs ?? null });
+  }
+  if (addrVal !== null && addrVal > 0) {
+    metrics.push({ name: '地址相对 CK', actualPs: addrVal, limitPs: bud.addrCmdToCkMaxPs ?? null });
+  }
+  if (tbVal !== null && tbVal > 0) {
+    metrics.push({ name: 'T 分支两臂时差', actualPs: tbVal, limitPs: bud.tBranchAsymMaxPs ?? null });
+  }
+  return metrics;
+}
+
+const FORMAT_SEVERITY = { INVALID: 5, FAILED: 4, INCOMPLETE: 3, NOT_RUN: 2, PASSED: 1 };
+const NATIVE_SEVERITY = { INVALID: 6, FAILED: 5, INCOMPLETE: 4, UNAVAILABLE: 3, NOT_RUN: 2, PASSED: 1 };
+
+function pickStricterClassification(primary, secondary, severityMap) {
+  if (!secondary) return primary;
+  if (!primary) return secondary;
+  return (severityMap[secondary.state] || 0) > (severityMap[primary.state] || 0) ? secondary : primary;
+}
+
+export function buildDemoPayload({ outputRoot = defaultOutputRoot, summaryPath = defaultBenchmarkSummaryPath } = {}) {
   const htmlPath = path.join(
     outputRoot,
     'benchmarks',
@@ -125,12 +199,31 @@ export function buildDemoPayload({ outputRoot = defaultOutputRoot } = {}) {
   const budgetPs = d.meta?.profile?.budgetsPs?.byteLaneDqToDqsMaxPs ?? 10;
   const afterSkewPs = trap.afterSkewPs ?? d.afterSummary.byteLaneWorstSkewPs;
   const timingAfter = d.verdicts?.timingAfter || d.afterSummary?.status || 'UNKNOWN';
-  const timingClassified =
+  let timingClassified =
     d.timingClassified ||
-    classifyTimingStatus({ status: timingAfter }, { actualPs: afterSkewPs, limitPs: budgetPs });
-  const formatClassified = d.formatClassified || classifyFormatCheck(d.formatCheck);
-  const nativeClassified =
+    classifyTimingStatus(
+      { status: timingAfter },
+      {
+        detailStatus: d.afterSummary?.status || null,
+        actualPs: afterSkewPs,
+        limitPs: budgetPs,
+        splitCrossingNetCount: d.afterSummary?.splitCrossingNetCount ?? 0,
+        errorCount: d.afterSummary?.errorCount ?? 0,
+        disconnectedNetCount: d.afterSummary?.disconnectedNetCount ?? 0
+      }
+    );
+  let formatClassified = d.formatClassified || classifyFormatCheck(d.formatCheck);
+  let nativeClassified =
     d.nativeClassified || classifyCaseNativeVerify(d.headlessVerify, d.verdicts?.nativeVerify || 'SKIPPED');
+
+  // Keep Calculation Basis dialog strictly synchronized with live benchmark summary when available
+  const live = buildLiveStatusPayload({ summaryPath, outputRoot });
+  const liveCase3 = live?.byCase?.case3_lpddr4_crosslayer_trap;
+  if (liveCase3) {
+    timingClassified = liveCase3.timing;
+    formatClassified = liveCase3.format;
+    nativeClassified = liveCase3.native;
+  }
 
   return {
     available: true,
@@ -187,67 +280,199 @@ export function buildLiveStatusPayload({
   const benchmarksRaw = readJsonSafe(summaryPath);
   const benchmarks = Array.isArray(benchmarksRaw) ? benchmarksRaw : [];
   const ng = readJsonSafe(ngPath);
+  const canonicalSet = new Set(CANONICAL_BENCHMARK_CASES);
+
   const byCase = {};
-  const nativeList = [];
-  const formatList = [];
-  let formatPassed = 0;
-  let formatChecked = 0;
+  const seenCounts = new Map();
+  const duplicateCaseIds = [];
+  const unknownCaseIds = [];
   let latestGeneratedAt = null;
   let case3FlightSkewPs = null;
 
   for (const row of benchmarks) {
+    if (!row || typeof row !== 'object') {
+      unknownCaseIds.push('(invalid-row)');
+      continue;
+    }
+    const caseId = typeof row.case === 'string' && row.case.trim() ? row.case.trim() : null;
+    if (!caseId) {
+      unknownCaseIds.push('(missing-case-id)');
+      continue;
+    }
+    const prevCount = seenCounts.get(caseId) || 0;
+    seenCounts.set(caseId, prevCount + 1);
+    if (!canonicalSet.has(caseId)) {
+      if (!unknownCaseIds.includes(caseId)) unknownCaseIds.push(caseId);
+      continue;
+    }
+    if (prevCount >= 1) {
+      if (!duplicateCaseIds.includes(caseId)) duplicateCaseIds.push(caseId);
+      if (byCase[caseId]) byCase[caseId].duplicate = true;
+      continue;
+    }
+
     const reportJsonPath = row.reportHtml
       ? path.join(path.dirname(row.reportHtml), 'ddr-tunepro-report.json')
       : null;
-    const reportJson = reportJsonPath ? readJsonSafe(reportJsonPath) : null;
+    const reportJsonRaw = reportJsonPath ? readJsonSafe(reportJsonPath) : null;
+    const batch = checkSameBatch(row.generatedAt || null, reportJsonRaw?.generatedAt || null);
+    // NEVER stitch stale detail reports from a different batch!
+    const reportJson = batch.batchMismatch ? null : reportJsonRaw;
+
     const genAt = row.generatedAt || reportJson?.generatedAt || null;
     if (genAt && (!latestGeneratedAt || genAt > latestGeneratedAt)) latestGeneratedAt = genAt;
 
-    const fc = row.formatCheck ?? reportJson?.formatCheck ?? null;
-    const fCls = classifyFormatCheck(fc);
-    formatList.push(fCls);
-    if (fCls.state !== 'NOT_RUN') {
-      formatChecked++;
-      if (fCls.state === 'PASSED') formatPassed++;
-    }
+    const hasOwnFormat = Object.prototype.hasOwnProperty.call(row, 'formatCheck') && row.formatCheck !== undefined;
+    const rowFormatCls = hasOwnFormat ? classifyFormatCheck(row.formatCheck) : null;
+    const detailFormatCls = reportJson && Object.prototype.hasOwnProperty.call(reportJson, 'formatCheck')
+      ? classifyFormatCheck(reportJson.formatCheck)
+      : null;
+    const fCls = batch.batchMismatch
+      ? {
+          state: 'INVALID',
+          tone: 'err',
+          label: '批次不匹配',
+          shortLabel: '批次冲突',
+          errorCount: null,
+          warningCount: null,
+          checkedAt: null,
+          reason: '汇总记录与明细生成时间不一致，禁止跨批次拼接，请重新验证'
+        }
+      : hasOwnFormat
+        ? pickStricterClassification(rowFormatCls, detailFormatCls, FORMAT_SEVERITY)
+        : detailFormatCls || classifyFormatCheck(null);
 
-    const hv = row.headlessVerify ?? reportJson?.headlessVerify ?? null;
-    const nc = classifyCaseNativeVerify(hv, row.verdicts?.nativeVerify || reportJson?.verdicts?.nativeVerify || 'SKIPPED');
-    nativeList.push(nc);
+    const hasOwnNative = Object.prototype.hasOwnProperty.call(row, 'headlessVerify') && row.headlessVerify !== undefined;
+    const rowNativeFallback = row.verdicts?.nativeVerify || (hasOwnNative ? undefined : 'SKIPPED');
+    const rowNativeCls = hasOwnNative
+      ? classifyCaseNativeVerify(row.headlessVerify, rowNativeFallback)
+      : row.verdicts?.nativeVerify
+        ? classifyCaseNativeVerify(null, row.verdicts.nativeVerify)
+        : null;
+    const detailNativeCls = reportJson && (reportJson.headlessVerify !== undefined || reportJson.verdicts?.nativeVerify)
+      ? classifyCaseNativeVerify(reportJson.headlessVerify ?? null, reportJson.verdicts?.nativeVerify || 'SKIPPED')
+      : null;
+    const nc = batch.batchMismatch
+      ? {
+          state: 'INVALID',
+          tone: 'err',
+          label: '批次不匹配',
+          shortLabel: '批次冲突',
+          rawStatus: 'BATCH_MISMATCH',
+          drcState: null,
+          drcCount: null,
+          ratlineCount: null,
+          pourCount: null,
+          rebuiltPouredCount: null,
+          verifiedAt: null,
+          reason: '汇总记录与明细生成时间不一致，禁止跨批次拼接，请重新验证'
+        }
+      : rowNativeCls
+        ? pickStricterClassification(rowNativeCls, detailNativeCls, NATIVE_SEVERITY)
+        : detailNativeCls || classifyCaseNativeVerify(null, 'SKIPPED');
 
-    const rawTiming = row.verdicts?.timingAfter || reportJson?.verdicts?.timingAfter || reportJson?.after?.status || null;
-    const afterSummary = reportJson?.after || null;
+    const profileName = row.profile || reportJson?.profile || '';
+    const metrics = buildApplicableMetrics(profileName, reportJson, row);
+    const rawTiming =
+      row.verdicts?.timingAfter ??
+      reportJson?.verdicts?.timingAfter ??
+      reportJson?.after?.status ??
+      null;
+    const detailTimingStatus = reportJson?.verdicts?.timingAfter || reportJson?.after?.status || null;
+    const splitNets = isNonNegInt(reportJson?.after?.splitCrossingNetCount)
+      ? reportJson.after.splitCrossingNetCount
+      : isNonNegInt(row.splitNets)
+        ? row.splitNets
+        : 0;
+    const errCount = isNonNegInt(reportJson?.after?.errorCount) ? reportJson.after.errorCount : 0;
+    const discNets = isNonNegInt(reportJson?.after?.disconnectedNetCount) ? reportJson.after.disconnectedNetCount : 0;
+
     const tc = classifyTimingStatus(
       { status: rawTiming },
-      { reason: row.inconclusiveReason || null }
+      {
+        batchMismatch: batch.batchMismatch,
+        detailStatus: detailTimingStatus,
+        metrics,
+        splitCrossingNetCount: splitNets,
+        errorCount: errCount,
+        disconnectedNetCount: discNets,
+        reason: row.inconclusiveReason || reportJson?.after?.inconclusiveReason || null
+      }
     );
 
-    if (row.case === 'case3_lpddr4_crosslayer_trap') {
+    if (caseId === 'case3_lpddr4_crosslayer_trap') {
       case3FlightSkewPs = reportJson?.before?.byteLaneWorstSkewPs ?? null;
     }
 
-    byCase[row.case] = {
+    const afterSummary = reportJson?.after || null;
+    byCase[caseId] = {
+      caseId,
+      duplicate: false,
+      source: reportJson ? 'summary+detail' : 'summary-only',
       generatedAt: genAt,
-      profile: row.profile || reportJson?.profile || '',
+      profile: profileName,
       timingAfter: tc.state,
-      timing: tc,
-      formatOk: fCls.state === 'PASSED' ? true : fCls.state === 'FAILED' || fCls.state === 'INVALID' ? false : null,
-      formatCheck: fc,
-      format: fCls,
+      timing: { ...tc, source: reportJson ? 'summary+detail' : 'summary-only', generatedAt: genAt },
+      formatOk:
+        fCls.state === 'PASSED'
+          ? true
+          : fCls.state === 'FAILED' || fCls.state === 'INVALID'
+            ? false
+            : null,
+      formatCheck: hasOwnFormat ? row.formatCheck : reportJson?.formatCheck ?? null,
+      format: { ...fCls, source: hasOwnFormat ? 'summary' : 'detail', generatedAt: fCls.checkedAt || genAt },
       formatCheckedAt: fCls.checkedAt,
-      native: nc,
+      native: { ...nc, source: hasOwnNative ? 'summary' : 'detail', generatedAt: nc.verifiedAt || genAt },
       afterSummary: afterSummary
         ? {
             byteLaneWorstSkewPs: afterSummary.byteLaneWorstSkewPs,
             addrCmdWorstSkewPs: afterSummary.addrCmdWorstSkewPs,
-            tBranchWorstAsymPs: afterSummary.tBranchWorstAsymPs
+            tBranchWorstAsymPs: afterSummary.tBranchWorstAsymPs,
+            splitCrossingNetCount: afterSummary.splitCrossingNetCount
           }
         : null
     };
   }
 
-  const formatSummary = summarizeSuiteFormatCheck(formatList);
-  const nativeSummary = summarizeSuiteNativeVerify(nativeList);
+  const missingCaseIds = CANONICAL_BENCHMARK_CASES.filter((id) => !byCase[id]);
+  const formatList = CANONICAL_BENCHMARK_CASES.map((id) =>
+    byCase[id] ? byCase[id].format : classifyFormatCheck(null)
+  );
+  const nativeList = CANONICAL_BENCHMARK_CASES.map((id) =>
+    byCase[id] ? byCase[id].native : classifyCaseNativeVerify(null, 'SKIPPED')
+  );
+
+  let formatChecked = 0;
+  let formatPassed = 0;
+  for (const f of formatList) {
+    if (f.state !== 'NOT_RUN') {
+      formatChecked++;
+      if (f.state === 'PASSED') formatPassed++;
+    }
+  }
+
+  const suiteMeta = {
+    expectedCount: CANONICAL_BENCHMARK_CASES.length,
+    duplicateCaseIds,
+    unknownCaseIds,
+    missingCaseIds
+  };
+  const formatSummary = summarizeSuiteFormatCheck(formatList, suiteMeta);
+  const nativeSummary = summarizeSuiteNativeVerify(nativeList, suiteMeta);
+
+  const integrityReasons = [];
+  if (duplicateCaseIds.length > 0) integrityReasons.push(`重复案例：${duplicateCaseIds.join('、')}`);
+  if (unknownCaseIds.length > 0) integrityReasons.push(`未知案例：${unknownCaseIds.join('、')}`);
+  if (missingCaseIds.length > 0) integrityReasons.push(`缺失案例：${missingCaseIds.join('、')}`);
+  const suiteIntegrity = {
+    ok: duplicateCaseIds.length === 0 && unknownCaseIds.length === 0,
+    expectedCaseIds: [...CANONICAL_BENCHMARK_CASES],
+    presentCount: Object.keys(byCase).length,
+    duplicateCaseIds,
+    unknownCaseIds,
+    missingCaseIds,
+    reason: integrityReasons.length > 0 ? integrityReasons.join('；') : null
+  };
 
   const externalBoards = EXTERNAL_BOARD_DEFS.map((def) => {
     const audit = readJsonSafe(def.auditPath);
@@ -283,7 +508,9 @@ export function buildLiveStatusPayload({
   return {
     toolVersion: 'v1.2.1',
     statusValid: Array.isArray(benchmarksRaw),
-    totalBenchmarks: benchmarks.length,
+    expectedBenchmarks: CANONICAL_BENCHMARK_CASES.length,
+    totalBenchmarks: Object.keys(byCase).length,
+    suiteIntegrity,
     latestGeneratedAt,
     formatChecked,
     formatPassed,
@@ -606,7 +833,10 @@ const indexHtml = `<!doctype html>
     text-align: left; padding: 10px 14px; background: var(--surface-2); color: var(--muted);
     font-size: 13px; font-weight: 600; border-bottom: 1px solid var(--border); white-space: nowrap;
   }
-  table.v-tbl td { padding: 11px 14px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  table.v-tbl td { padding: 11px 14px; border-bottom: 1px solid var(--border); white-space: nowrap; vertical-align: top; }
+  .cell-reason { white-space: normal; max-width: 280px; font-size: 12px; line-height: 1.45; margin-top: 4px; color: var(--text-2); }
+  .cell-reason.err { color: var(--err); }
+  .cell-reason.warn { color: var(--warn); }
   table.v-tbl tbody tr:last-child td { border-bottom: 0; }
   table.v-tbl tbody tr:hover { background: var(--surface-2); }
 
@@ -927,31 +1157,53 @@ const indexHtml = `<!doctype html>
 
   const MANIFEST_HINT = '请粘贴完整工程目录，或选择 pcb 文件夹中的 .epcb2 文件。';
 
+  const isNNInt = (x) => typeof x === 'number' && Number.isInteger(x) && x >= 0;
+
   function normTiming(rec, opts = {}) {
     if (!rec || typeof rec !== 'object') {
       return { state: 'INVALID', tone: 'err', label: '状态记录异常', reason: '缺少时序判定记录' };
     }
-    const sev = { INVALID: 4, FAIL: 3, INCONCLUSIVE: 2, PASS: 1 };
-    const s1 = rec.timing?.state || null;
-    const s2 = rec.timingAfter ?? rec.status ?? null;
-    let raw = s1 || s2;
-    if (s1 && s2 && s1 !== s2) {
-      raw = (sev[s2] || 4) >= (sev[s1] || 4) ? s2 : s1;
+    if (rec.timing && typeof rec.timing === 'object' && rec.timing.state && rec.timing.tone && rec.timing.label) {
+      const t = rec.timing;
+      const actualPs = typeof opts.actualPs === 'number' ? opts.actualPs : t.actualPs;
+      const limitPs = typeof opts.limitPs === 'number' ? opts.limitPs : t.limitPs;
+      const over = typeof actualPs === 'number' && typeof limitPs === 'number' && actualPs > limitPs + 0.01;
+      if (t.state === 'PASS' && over) {
+        const excess = +(actualPs - limitPs).toFixed(2);
+        return {
+          state: 'FAIL',
+          tone: 'err',
+          label: '摘要与明细冲突',
+          reason: '摘要标 PASS，实值 ' + actualPs.toFixed(2) + ' ps，上限 ' + limitPs + ' ps，超出 ' + excess.toFixed(2) + ' ps'
+        };
+      }
+      return t;
     }
+    const raw = rec.timingAfter ?? rec.status ?? null;
     const actualPs = typeof opts.actualPs === 'number' ? opts.actualPs : null;
     const limitPs = typeof opts.limitPs === 'number' ? opts.limitPs : null;
     const over = actualPs !== null && limitPs !== null && actualPs > limitPs + 0.01;
-    const reason = rec.timing?.reason || rec.inconclusiveReason || opts.reason || null;
+    const reason = rec.inconclusiveReason || opts.reason || null;
+    if (raw === 'NOT_RUN') return { state: 'NOT_RUN', tone: 'neutral', label: '未生成', reason: reason || '尚未生成分析结果' };
     if (raw === 'INCONCLUSIVE') {
       return { state: 'INCONCLUSIVE', tone: 'warn', label: '无法判定', reason: reason || '缺少必要参考信号（DQS / CK）' };
     }
-    if (raw === 'FAIL' || (raw === 'PASS' && over)) {
+    if (raw === 'PASS' && over) {
+      const excess = (actualPs - limitPs).toFixed(2);
+      return {
+        state: 'FAIL',
+        tone: 'err',
+        label: '摘要与明细冲突',
+        reason: '摘要标 PASS，实值 ' + actualPs.toFixed(2) + ' ps，上限 ' + limitPs + ' ps，超出 ' + excess + ' ps'
+      };
+    }
+    if (raw === 'FAIL' || over) {
       const excess = over ? (actualPs - limitPs).toFixed(2) : null;
       return {
         state: 'FAIL',
         tone: 'err',
         label: '存在时序超限',
-        reason: reason || (excess ? '实测 ' + actualPs.toFixed(2) + ' ps，超出 ' + limitPs + ' ps 限值 +' + excess + ' ps' : '存在超限或跨分割项')
+        reason: reason || (excess ? '实值 ' + actualPs.toFixed(2) + ' ps，上限 ' + limitPs + ' ps，超出 ' + excess + ' ps' : '存在超限或跨分割项')
       };
     }
     if (raw === 'PASS') {
@@ -961,89 +1213,65 @@ const indexHtml = `<!doctype html>
   }
 
   function normFormat(rec) {
-    if (!rec || typeof rec !== 'object') return { state: 'NOT_RUN', tone: 'neutral', label: '未检查', errorCount: null };
+    if (!rec || typeof rec !== 'object') return { state: 'NOT_RUN', tone: 'neutral', label: '未检查', errorCount: null, reason: null };
+    if (rec.format && typeof rec.format === 'object' && rec.format.state && rec.format.tone && rec.format.label) {
+      return rec.format;
+    }
     const fc = rec.formatCheck;
     if (fc && typeof fc === 'object' && typeof fc.ok === 'boolean') {
-      const ec = typeof fc.errorCount === 'number' ? fc.errorCount : null;
+      const ec = isNNInt(fc.errorCount) ? fc.errorCount : null;
       if (fc.ok === false || (ec !== null && ec > 0)) {
-        return { state: 'FAILED', tone: 'err', label: ec > 0 ? '格式检查失败（' + ec + ' 错）' : '格式检查失败', errorCount: ec };
+        return { state: 'FAILED', tone: 'err', label: ec > 0 ? '格式检查失败（' + ec + ' 错）' : '格式检查失败', errorCount: ec, reason: '格式检查未通过' };
       }
-      return { state: 'PASSED', tone: 'ok', label: '0 错误', errorCount: 0 };
+      if (ec === null) {
+        return { state: 'INCOMPLETE', tone: 'warn', label: '格式记录不完整', errorCount: null, reason: '缺少 errorCount 计数，请重新验证' };
+      }
+      return { state: 'PASSED', tone: 'ok', label: '0 错误', errorCount: 0, reason: null };
     }
-    if (rec.format && typeof rec.format === 'object' && rec.format.state) return rec.format;
-    if (rec.formatOk === false) return { state: 'FAILED', tone: 'err', label: '格式检查失败', errorCount: null };
-    if (rec.formatOk === true) return { state: 'PASSED', tone: 'ok', label: '0 错误', errorCount: 0 };
-    return { state: 'NOT_RUN', tone: 'neutral', label: '未检查', errorCount: null };
+    return { state: 'NOT_RUN', tone: 'neutral', label: '未检查', errorCount: null, reason: null };
   }
 
   function normNative(nat) {
     if (!nat || typeof nat !== 'object') {
-      return { state: 'NOT_RUN', tone: 'neutral', label: '待执行', longLabel: 'EDA 原生复验待执行' };
+      return { state: 'NOT_RUN', tone: 'neutral', label: '待执行', longLabel: 'EDA 原生复验待执行', reason: null };
     }
-    const drc = typeof nat.drcCount === 'number' ? nat.drcCount : null;
-    const rat = typeof nat.ratlineCount === 'number' ? nat.ratlineCount : null;
     const st = nat.state || nat.status;
-    if (st === 'FAILED' || st === 'FAIL' || st === 'DRC_FAILED' || (nat.ok === false && st !== 'BRIDGE_OFFLINE' && st !== 'CLI_NOT_FOUND' && st !== 'UNAVAILABLE') || (drc !== null && drc > 0) || (rat !== null && rat > 0)) {
-      const lbl = drc > 0 ? '检出 ' + drc + ' 项 DRC 违规' : rat > 0 ? '检出 ' + rat + ' 条飞线' : (nat.label || '复验失败');
-      return { state: 'FAILED', tone: 'err', label: lbl, longLabel: 'EDA 原生复验失败（' + lbl + '）', drcCount: drc, ratlineCount: rat };
+    if (nat.state && nat.tone && nat.label) {
+      const longLabel =
+        st === 'PASSED' ? 'EDA 原生复验已通过（DRC = 0）'
+        : st === 'NOT_RUN' ? 'EDA 原生复验待执行'
+        : st === 'UNAVAILABLE' ? 'EDA 原生复验' + nat.label
+        : st === 'INCOMPLETE' ? 'EDA 原生复验记录不完整（' + (nat.reason || '请重新验证') + '）'
+        : 'EDA 原生复验异常（' + nat.label + '）';
+      return { ...nat, longLabel };
+    }
+    const drc = isNNInt(nat.drcCount) ? nat.drcCount : null;
+    const rat = isNNInt(nat.ratlineCount) ? nat.ratlineCount : null;
+    const pour = isNNInt(nat.pourCount) ? nat.pourCount : null;
+    const rebuilt = isNNInt(nat.rebuiltPouredCount) ? nat.rebuiltPouredCount : null;
+    const badState = typeof nat.drcState === 'string' && nat.drcState && nat.drcState !== 'passed';
+    const pourBad = pour !== null && pour > 0 && rebuilt !== null && rebuilt < pour;
+    if (st === 'FAILED' || st === 'FAIL' || st === 'DRC_FAILED' || badState || pourBad || (drc !== null && drc > 0) || (rat !== null && rat > 0)) {
+      const lbl = drc > 0 ? '检出 ' + drc + ' 项 DRC 违规' : pourBad ? '记录矛盾（铺铜 ' + rebuilt + '/' + pour + '）' : (nat.label || '复验失败');
+      return { state: 'FAILED', tone: 'err', label: lbl, longLabel: 'EDA 原生复验失败（' + lbl + '）', drcCount: drc, ratlineCount: rat, reason: nat.reason || lbl };
     }
     if (st === 'UNAVAILABLE' || st === 'BRIDGE_OFFLINE' || st === 'CLI_NOT_FOUND') {
       const lbl = nat.label || '环境不可用（EDA 未连接）';
-      return { state: 'UNAVAILABLE', tone: 'warn', label: lbl, longLabel: 'EDA 原生复验' + lbl };
+      return { state: 'UNAVAILABLE', tone: 'warn', label: lbl, longLabel: 'EDA 原生复验' + lbl, reason: nat.reason || lbl };
+    }
+    if (st === 'INCOMPLETE') {
+      return { state: 'INCOMPLETE', tone: 'warn', label: nat.label || '复验记录不完整', longLabel: 'EDA 原生复验记录不完整（请重新验证）', reason: nat.reason || '缺少关键计数，请重新验证' };
     }
     if (st === 'PASSED' || st === 'PASS') {
-      return { state: 'PASSED', tone: 'ok', label: 'DRC 通过', longLabel: 'EDA 原生复验已通过（DRC = 0）' };
+      if (nat.drcState !== 'passed' || drc === null || rat === null || pour === null || (pour > 0 && rebuilt === null)) {
+        return { state: 'INCOMPLETE', tone: 'warn', label: '复验记录不完整', longLabel: 'EDA 原生复验记录不完整（请重新验证）', reason: '缺少关键计数，请重新验证' };
+      }
+      return { state: 'PASSED', tone: 'ok', label: 'DRC 通过', longLabel: 'EDA 原生复验已通过（DRC = 0）', reason: null };
     }
     if (st === 'NOT_RUN' || st === 'SKIPPED') {
-      return { state: 'NOT_RUN', tone: 'neutral', label: '待执行', longLabel: 'EDA 原生复验待执行' };
+      return { state: 'NOT_RUN', tone: 'neutral', label: '待执行', longLabel: 'EDA 原生复验待执行', reason: null };
     }
-    return { state: 'FAILED', tone: 'err', label: '复验记录异常', longLabel: 'EDA 原生复验记录异常' };
-  }
-
-  function summarizeCaseFormatsClient(caseKeys, byCase) {
-    let passed = 0, failed = 0, invalid = 0, notRun = 0;
-    for (const k of caseKeys) {
-      const f = normFormat(byCase?.[k]);
-      if (f.state === 'PASSED') passed++;
-      else if (f.state === 'FAILED') failed++;
-      else if (f.state === 'INVALID') invalid++;
-      else notRun++;
-    }
-    const total = caseKeys.length;
-    if (failed > 0 || invalid > 0) {
-      const parts = [passed + '/' + total + ' 通过'];
-      if (failed > 0) parts.push(failed + ' 例失败');
-      if (invalid > 0) parts.push(invalid + ' 例异常');
-      if (notRun > 0) parts.push(notRun + ' 例未检查');
-      return { state: 'FAILED', tone: 'err', label: parts.join('，'), sub: '存在格式错误，请核查失败工程' };
-    }
-    if (total > 0 && passed === total) return { state: 'PASSED', tone: 'ok', label: passed + ' / ' + total + ' 通过', sub: '全部 0 错误（lceda-pro format validate）' };
-    if (passed > 0) return { state: 'PARTIAL', tone: 'warn', label: passed + '/' + total + ' 通过，' + notRun + ' 例未检查', sub: '存在尚未执行格式检查的工程' };
-    return { state: 'NOT_RUN', tone: 'neutral', label: '尚未检查', sub: 'lceda-pro format validate' };
-  }
-
-  function summarizeCaseNativesClient(caseKeys, byCase) {
-    let passed = 0, failed = 0, unavailable = 0, notRun = 0, drcTotal = 0;
-    for (const k of caseKeys) {
-      const n = normNative(byCase?.[k]?.native);
-      if (n.state === 'PASSED') passed++;
-      else if (n.state === 'FAILED') { failed++; if (n.drcCount > 0) drcTotal += n.drcCount; }
-      else if (n.state === 'UNAVAILABLE') unavailable++;
-      else notRun++;
-    }
-    const total = caseKeys.length;
-    if (failed > 0) {
-      return {
-        state: 'FAILED',
-        tone: 'err',
-        label: drcTotal > 0 ? '检出 ' + drcTotal + ' 项 DRC 违规' : failed + '/' + total + ' 复验失败',
-        sub: passed + '/' + total + ' 通过，' + failed + ' 例失败'
-      };
-    }
-    if (total > 0 && passed === total) return { state: 'PASSED', tone: 'ok', label: passed + '/' + total + ' DRC 通过', sub: '全部通过嘉立创 EDA 原生重开与 DRC' };
-    if (unavailable > 0) return { state: 'UNAVAILABLE', tone: 'warn', label: passed > 0 ? passed + '/' + total + ' 通过，' + unavailable + ' 例不可用' : '环境不可用', sub: '本地嘉立创 EDA 桌面端桥接未连接' };
-    if (passed > 0) return { state: 'PARTIAL', tone: 'warn', label: passed + '/' + total + ' 通过，' + notRun + ' 例待执行', sub: '部分案例尚未执行原生复验' };
-    return { state: 'NOT_RUN', tone: 'neutral', label: '待执行', sub: '启动本地 EDA 后可加 --verify 复验' };
+    return { state: 'INVALID', tone: 'err', label: '复验记录异常', longLabel: 'EDA 原生复验记录异常', reason: nat.reason || '状态记录异常' };
   }
 
   const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -1655,13 +1883,13 @@ const indexHtml = `<!doctype html>
       case4_adversarial_split_congested: ['布线冲突', 'case4']
     };
     const caseKeys = Object.keys(caseNames);
-
-    const fmtSummary = statusCorrupt
-      ? { state: 'INVALID', tone: 'err', label: '记录异常', sub: '无法读取格式检查汇总' }
-      : summarizeCaseFormatsClient(caseKeys, st.byCase);
-    const natSummary = statusCorrupt
-      ? { state: 'INVALID', tone: 'err', label: '记录异常', sub: '无法读取原生复验汇总' }
-      : summarizeCaseNativesClient(caseKeys, st.byCase);
+    const fmtSummary = statusCorrupt || !st.formatSummary
+      ? { state: 'INVALID', tone: 'err', label: '记录异常', detail: '无法读取格式检查汇总' }
+      : st.formatSummary;
+    const natSummary = statusCorrupt || !st.nativeSummary
+      ? { state: 'INVALID', tone: 'err', label: '记录异常', detail: '无法读取原生复验汇总' }
+      : st.nativeSummary;
+    const suiteIntegrity = !statusCorrupt ? st.suiteIntegrity : null;
 
     const benchRows = Object.entries(caseNames).map(([key, [label, cid]]) => {
       const r = !statusCorrupt ? st.byCase?.[key] : null;
@@ -1674,12 +1902,20 @@ const indexHtml = `<!doctype html>
       const tc = normTiming(r);
       const fc = normFormat(r);
       const nc = normNative(r.native);
-      const tTitle = tc.reason ? ' title="' + esc(tc.reason) + '"' : '';
-      const tExtra = tc.state === 'INCONCLUSIVE' && tc.reason ? '<div style="font-size:12px;color:var(--warn);margin-top:2px">' + esc(tc.reason) + '</div>' : '';
-      const tPill = '<span class="pill ' + tc.tone + '"' + tTitle + '>' + esc(tc.label) + '</span>' + tExtra;
-      const fPill = '<span class="pill ' + fc.tone + '">' + esc(fc.label) + '</span>';
-      const nPill = '<span class="pill ' + nc.tone + '">' + esc(nc.label) + '</span>';
-      return '<tr><td style="font-weight:600">' + esc(label) + '</td><td class="mono">' + esc(r.profile || '—') + '</td><td>' + tPill + '</td><td>' + fPill + '</td><td>' + nPill + '</td><td><button class="btn ghost open-case-btn" data-cid="' + cid + '" style="padding:4px 10px">查看工程</button></td></tr>';
+      const dupBadge = r.duplicate ? ' <span class="pill err" style="margin-left:6px">重复案例</span>' : '';
+      const tExtra = (tc.state !== 'PASS' && tc.state !== 'NOT_RUN' && tc.reason)
+        ? '<div class="cell-reason ' + (tc.tone === 'err' ? 'err' : tc.tone === 'warn' ? 'warn' : '') + '">' + esc(tc.reason) + '</div>'
+        : '';
+      const fExtra = (fc.state !== 'PASSED' && fc.state !== 'NOT_RUN' && fc.reason)
+        ? '<div class="cell-reason ' + (fc.tone === 'err' ? 'err' : fc.tone === 'warn' ? 'warn' : '') + '">' + esc(fc.reason) + '</div>'
+        : '';
+      const nExtra = (nc.state !== 'PASSED' && nc.state !== 'NOT_RUN' && nc.reason)
+        ? '<div class="cell-reason ' + (nc.tone === 'err' ? 'err' : nc.tone === 'warn' ? 'warn' : '') + '">' + esc(nc.reason) + '</div>'
+        : '';
+      const tPill = '<span class="pill ' + tc.tone + '"' + (tc.reason ? ' title="' + esc(tc.reason) + '"' : '') + '>' + esc(tc.label) + '</span>' + tExtra;
+      const fPill = '<span class="pill ' + fc.tone + '"' + (fc.reason ? ' title="' + esc(fc.reason) + '"' : '') + '>' + esc(fc.label) + '</span>' + fExtra;
+      const nPill = '<span class="pill ' + nc.tone + '"' + (nc.reason ? ' title="' + esc(nc.reason) + '"' : '') + '>' + esc(nc.label) + '</span>' + nExtra;
+      return '<tr><td style="font-weight:600">' + esc(label) + dupBadge + '</td><td class="mono">' + esc(r.profile || '—') + '</td><td>' + tPill + '</td><td>' + fPill + '</td><td>' + nPill + '</td><td><button class="btn ghost open-case-btn" data-cid="' + cid + '" style="padding:4px 10px">查看工程</button></td></tr>';
     }).join('');
 
     const extBoards = (!statusCorrupt && Array.isArray(st.externalBoards)) ? st.externalBoards : [];
@@ -1696,7 +1932,9 @@ const indexHtml = `<!doctype html>
 
     const corruptBanner = statusCorrupt
       ? '<div class="scope-box" style="background:var(--err-soft);border-color:var(--err);color:var(--err);margin-bottom:16px"><b>验证状态记录异常：</b>未能读取有效的基准汇总数据（/api/status 缺失或结构损坏），以下状态均标记为异常而非默认通过，请运行 <code>npm run benchmarks:run</code> 后刷新。</div>'
-      : '';
+      : (suiteIntegrity && suiteIntegrity.ok === false)
+        ? '<div class="scope-box" style="background:var(--err-soft);border-color:var(--err);color:var(--err);margin-bottom:16px"><b>摘要清单完整性异常：</b>' + esc(suiteIntegrity.reason || '检测到重复或未知案例 ID') + '，已拒绝汇总为通过，请重新运行 <code>npm run benchmarks:run</code> 或 <code>node bin/ddr-tunepro.mjs benchmark --verify</code>。</div>'
+        : '';
     const kpiCol = (tone) => tone === 'ok' ? 'var(--ok)' : tone === 'err' ? 'var(--err)' : tone === 'warn' ? 'var(--warn)' : 'var(--muted)';
 
     let ngHtml = '';
@@ -1757,9 +1995,9 @@ const indexHtml = `<!doctype html>
       '<div class="v-head"><h1>验证中心</h1><p>独立分列时序计算、格式检查与嘉立创 EDA 原生复验三维度记录，并汇总 ngspice-47 交叉仿真与开源硬件核验结果（DDR-TunePro ' + esc((!statusCorrupt && st.toolVersion) || 'v1.2.1') + '）。</p></div>' +
       corruptBanner +
       '<div class="v-kpis">' +
-        '<div class="v-kpi"><div class="k">格式检查</div><div class="v" style="color:' + kpiCol(fmtSummary.tone) + '">' + esc(fmtSummary.label) + '</div><div class="s">' + esc(fmtSummary.sub) + '</div></div>' +
-        '<div class="v-kpi"><div class="k">EDA 原生复验</div><div class="v" style="color:' + kpiCol(natSummary.tone) + '">' + esc(natSummary.label) + '</div><div class="s">' + esc(natSummary.sub) + '</div></div>' +
-        '<div class="v-kpi"><div class="k">SPICE 最大 t50 差</div><div class="v" style="color:var(--accent)">' + (d ? d.tierA_maxAbsDeltaT50Ps + ' ps' : '—') + '</div><div class="s">' + (d ? d.scenarioCount + ' 通道无损核对照' : '未加载') + '</div></div>' +
+        '<div class="v-kpi"><div class="k">格式检查</div><div class="v" data-kpi="format" style="color:' + kpiCol(fmtSummary.tone) + '">' + esc(fmtSummary.label) + '</div><div class="s">' + esc(fmtSummary.detail || fmtSummary.sub || '') + '</div></div>' +
+        '<div class="v-kpi"><div class="k">EDA 原生复验</div><div class="v" data-kpi="native" style="color:' + kpiCol(natSummary.tone) + '">' + esc(natSummary.label) + '</div><div class="s">' + esc(natSummary.detail || natSummary.sub || '') + '</div></div>' +
+        '<div class="v-kpi"><div class="k">SPICE 最大 t50 差</div><div class="v" style="color:var(--accent)">' + (d ? d.tierA_maxAbsDeltaT50Ps + ' ps' : '—') + '</div><div class="s">' + (d ? d.scenarioCount + ' 通道无损核对照' + (d.generatedAt ? ' · ' + esc(String(d.generatedAt).slice(0, 10)) : '') : '未加载') + '</div></div>' +
         '<div class="v-kpi"><div class="k">开源硬件实板</div><div class="v">' + (extBoards.length ? extBoards.length + ' 块' : '未加载') + '</div><div class="s">' + (extBoards.length ? extBoards.map((b) => esc(b.specLabel)).join(' / ') : '需核验记录文件') + '</div></div>' +
       '</div>' +
 
@@ -1856,7 +2094,7 @@ export function createWorkbenchServer({
     }
     if (cleanUrl === '/api/demo-data') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
-      res.end(JSON.stringify(buildDemoPayload({ outputRoot })));
+      res.end(JSON.stringify(buildDemoPayload({ outputRoot, summaryPath: benchmarkSummaryPath })));
       return;
     }
     if (cleanUrl === '/api/status') {

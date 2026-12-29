@@ -1,13 +1,31 @@
 /**
  * Unified 3-Dimension Verification Status Classifier (Timing / Format Check / Native EDA).
  *
- * Strict invariants:
+ * Strict engineering evidence invariants:
  * 1. Never conflate timing calculation, format validation, and native JLCEDA Pro reopen verification.
- * 2. Never collapse `FAILED` into `NOT_RUN` / `未检查` / `待执行`, or `INCONCLUSIVE` into `存在时序超限`.
- * 3. Detect missing, corrupt, or self-contradictory records (e.g., `ok: true` with `errorCount > 0`,
- *    or `timingAfter: PASS` while measured skew exceeds budget) instead of showing false green.
- * 4. Suite aggregates always preserve the total denominator and never render partial/failed sets in green.
+ * 2. Never default missing counts (`errorCount`, `drcCount`, `ratlineCount`, `pourCount`,
+ *    `rebuiltPouredCount`) to `0` — incomplete pass claims MUST return `INCOMPLETE` (warn).
+ * 3. Reject every contradiction (`status: PASS` with `drcState !== 'passed'`, `rebuiltPouredCount < pourCount`,
+ *    `drcCount > 0`, `ok: true` with `errorCount > 0`, or summary `timingAfter: PASS` vs detail `FAIL` /
+ *    over-budget skew / split-plane errors) as red `FAILED` / `INVALID` with explicit cause & numbers.
+ * 4. Suite aggregates enforce fixed canonical benchmark case IDs, preserve total denominator,
+ *    and flag duplicate or unknown case IDs as `INVALID` (red) consistently on both API and UI.
  */
+
+export const CANONICAL_BENCHMARK_CASES = [
+  'case1_ddr3l_flyby_6layer',
+  'case2_ddr3_tbranch_termination',
+  'case3_lpddr4_crosslayer_trap',
+  'case4_adversarial_split_congested'
+];
+
+export function isNonNegInt(x) {
+  return typeof x === 'number' && Number.isInteger(x) && x >= 0;
+}
+
+function r2(x) {
+  return Math.round((Number(x) || 0) * 100) / 100;
+}
 
 export function classifyTimingStatus(input = {}, options = {}) {
   if (!input || typeof input !== 'object') {
@@ -19,18 +37,112 @@ export function classifyTimingStatus(input = {}, options = {}) {
       reason: '缺少有效时序判定记录',
       actualPs: null,
       limitPs: null,
-      excessPs: null
+      excessPs: null,
+      contradictory: false
+    };
+  }
+
+  if (options.batchMismatch) {
+    return {
+      state: 'INVALID',
+      tone: 'err',
+      label: '摘要与明细批次不匹配',
+      shortLabel: '批次冲突',
+      reason: options.reason || '汇总记录与单工程明细生成时间不一致，禁止跨批次拼接，请重新运行验证',
+      actualPs: null,
+      limitPs: null,
+      excessPs: null,
+      contradictory: true
     };
   }
 
   const rawStatus = input.status ?? input.timingAfter ?? null;
-  const actualPs = typeof options.actualPs === 'number' && Number.isFinite(options.actualPs) ? options.actualPs : null;
-  const limitPs = typeof options.limitPs === 'number' && Number.isFinite(options.limitPs) ? options.limitPs : null;
-  const excessPs = actualPs !== null && limitPs !== null ? Math.round((actualPs - limitPs) * 100) / 100 : null;
-  const overBudget = excessPs !== null && excessPs > 0.01;
+  if (rawStatus === 'NOT_RUN' || rawStatus === 'MISSING') {
+    return {
+      state: 'NOT_RUN',
+      tone: 'neutral',
+      label: '未生成',
+      shortLabel: '未生成',
+      reason: options.reason || '尚未生成该基准工程的分析结果',
+      actualPs: null,
+      limitPs: null,
+      excessPs: null,
+      contradictory: false
+    };
+  }
+
+  // Evaluate worst applicable metric across provided constraint list (or single actualPs/limitPs)
+  const metricList = Array.isArray(options.metrics) ? [...options.metrics] : [];
+  if (typeof options.actualPs === 'number' && Number.isFinite(options.actualPs) && typeof options.limitPs === 'number' && Number.isFinite(options.limitPs)) {
+    metricList.push({
+      name: options.metricName || '主约束',
+      actualPs: options.actualPs,
+      limitPs: options.limitPs
+    });
+  }
+
+  let worstOver = null;
+  for (const m of metricList) {
+    if (typeof m?.actualPs !== 'number' || !Number.isFinite(m.actualPs)) continue;
+    if (typeof m?.limitPs !== 'number' || !Number.isFinite(m.limitPs) || m.limitPs <= 0) continue;
+    const ex = r2(m.actualPs - m.limitPs);
+    if (ex > 0.01 && (!worstOver || ex > worstOver.excessPs)) {
+      worstOver = { name: m.name || '时序约束', actualPs: r2(m.actualPs), limitPs: r2(m.limitPs), excessPs: ex };
+    }
+  }
+
+  const firstMetric = metricList.find((m) => typeof m?.actualPs === 'number' && typeof m?.limitPs === 'number') || null;
+  const actualPs = worstOver ? worstOver.actualPs : (firstMetric ? r2(firstMetric.actualPs) : null);
+  const limitPs = worstOver ? worstOver.limitPs : (firstMetric ? r2(firstMetric.limitPs) : null);
+  const excessPs = worstOver ? worstOver.excessPs : (actualPs !== null && limitPs !== null ? r2(actualPs - limitPs) : null);
+  const overBudget = Boolean(worstOver);
+
+  const detailStatus = options.detailStatus || null;
+  const splitNets = isNonNegInt(options.splitCrossingNetCount) ? options.splitCrossingNetCount : 0;
+  const errCount = isNonNegInt(options.errorCount) ? options.errorCount : 0;
+  const discNets = isNonNegInt(options.disconnectedNetCount) ? options.disconnectedNetCount : 0;
+  const hasDetailError = detailStatus === 'FAIL' || overBudget || splitNets > 0 || errCount > 0 || discNets > 0;
   const explicitReason = options.reason || input.inconclusiveReason || input.reason || null;
 
-  if (rawStatus === 'INCONCLUSIVE') {
+  // Contradiction: summary claims PASS while detail / measurements show FAIL or INCONCLUSIVE
+  if (rawStatus === 'PASS' && (hasDetailError || detailStatus === 'INCONCLUSIVE')) {
+    const parts = [];
+    if (detailStatus && detailStatus !== 'PASS') parts.push(`摘要标 PASS，明细为 ${detailStatus}`);
+    else parts.push('摘要标 PASS，但实测指标超限');
+    if (overBudget) {
+      parts.push(`实值 ${actualPs.toFixed(2)} ps，上限 ${limitPs} ps，超出 ${excessPs.toFixed(2)} ps`);
+    }
+    if (splitNets > 0) parts.push(`跨分割 ${splitNets} 网`);
+    if (discNets > 0) parts.push(`断路 ${discNets} 网`);
+    return {
+      state: 'FAIL',
+      tone: 'err',
+      label: '摘要与明细冲突',
+      shortLabel: '摘要与明细冲突',
+      reason: parts.join('：'),
+      actualPs,
+      limitPs,
+      excessPs,
+      contradictory: true
+    };
+  }
+
+  // Reverse contradiction: summary claims FAIL while same-batch detail cleanly reports PASS with no errors
+  if (rawStatus === 'FAIL' && detailStatus === 'PASS' && !overBudget && splitNets === 0 && errCount === 0 && discNets === 0) {
+    return {
+      state: 'FAIL',
+      tone: 'err',
+      label: '摘要与明细冲突',
+      shortLabel: '摘要与明细冲突',
+      reason: '摘要标 FAIL，同批次明细标 PASS，请重新运行验证',
+      actualPs,
+      limitPs,
+      excessPs,
+      contradictory: true
+    };
+  }
+
+  if (rawStatus === 'INCONCLUSIVE' || detailStatus === 'INCONCLUSIVE') {
     return {
       state: 'INCONCLUSIVE',
       tone: 'warn',
@@ -39,20 +151,21 @@ export function classifyTimingStatus(input = {}, options = {}) {
       reason: explicitReason || '缺少必要参考信号（如 DQS / CK 或差分对不完整）',
       actualPs,
       limitPs,
-      excessPs
+      excessPs,
+      contradictory: false
     };
   }
 
-  if (rawStatus === 'FAIL' || (rawStatus === 'PASS' && overBudget)) {
-    const contradictory = rawStatus === 'PASS' && overBudget;
+  if (rawStatus === 'FAIL' || overBudget) {
     let reason = explicitReason;
-    if (!reason && overBudget) {
-      reason = `实测 ${actualPs.toFixed(2)} ps，限值 ≤ ${limitPs} ps，超出 ${excessPs.toFixed(2)} ps`;
-    } else if (!reason) {
-      reason = '存在超限项或参考面跨分割';
-    }
-    if (contradictory) {
-      reason = `判定记录存在矛盾：${reason}`;
+    if (!reason) {
+      const parts = [];
+      if (overBudget) {
+        parts.push(`实值 ${actualPs.toFixed(2)} ps，上限 ${limitPs} ps，超出 ${excessPs.toFixed(2)} ps`);
+      }
+      if (splitNets > 0) parts.push(`跨分割 ${splitNets} 网`);
+      if (discNets > 0) parts.push(`断路 ${discNets} 网`);
+      reason = parts.length > 0 ? parts.join('；') : '存在超限项或参考面跨分割';
     }
     return {
       state: 'FAIL',
@@ -63,7 +176,7 @@ export function classifyTimingStatus(input = {}, options = {}) {
       actualPs,
       limitPs,
       excessPs,
-      contradictory
+      contradictory: false
     };
   }
 
@@ -76,7 +189,8 @@ export function classifyTimingStatus(input = {}, options = {}) {
       reason: limitPs !== null ? `符合 ≤ ${limitPs} ps 限值` : null,
       actualPs,
       limitPs,
-      excessPs
+      excessPs,
+      contradictory: false
     };
   }
 
@@ -88,7 +202,8 @@ export function classifyTimingStatus(input = {}, options = {}) {
     reason: rawStatus ? `无法识别的时序状态：${String(rawStatus)}` : '缺少有效时序判定记录',
     actualPs,
     limitPs,
-    excessPs
+    excessPs,
+    contradictory: false
   };
 }
 
@@ -115,16 +230,12 @@ export function classifyFormatCheck(formatCheck) {
       errorCount: null,
       warningCount: null,
       checkedAt: null,
-      reason: '格式检查数据结构损坏'
+      reason: '格式检查数据结构损坏，请重新验证'
     };
   }
 
-  const errorCount = typeof formatCheck.errorCount === 'number' && Number.isFinite(formatCheck.errorCount)
-    ? formatCheck.errorCount
-    : null;
-  const warningCount = typeof formatCheck.warningCount === 'number' && Number.isFinite(formatCheck.warningCount)
-    ? formatCheck.warningCount
-    : 0;
+  const errorCount = isNonNegInt(formatCheck.errorCount) ? formatCheck.errorCount : null;
+  const warningCount = isNonNegInt(formatCheck.warningCount) ? formatCheck.warningCount : null;
   const checkedAt = formatCheck.checkedAt || null;
 
   if (formatCheck.ok === true && errorCount !== null && errorCount > 0) {
@@ -137,7 +248,7 @@ export function classifyFormatCheck(formatCheck) {
       warningCount,
       checkedAt,
       contradictory: true,
-      reason: `ok=true 与 errorCount=${errorCount} 矛盾`
+      reason: `ok=true 与 errorCount=${errorCount} 矛盾，请重新验证`
     };
   }
 
@@ -160,24 +271,44 @@ export function classifyFormatCheck(formatCheck) {
     };
   }
 
+  // Strict evidence completeness: NEVER fill missing errorCount with 0!
+  if (errorCount === null) {
+    return {
+      state: 'INCOMPLETE',
+      tone: 'warn',
+      label: '格式记录不完整',
+      shortLabel: '记录不完整',
+      errorCount: null,
+      warningCount,
+      checkedAt,
+      missingFields: ['errorCount'],
+      reason: '缺少 errorCount 非负整数计数，无法确认零错误，请重新验证'
+    };
+  }
+
   return {
     state: 'PASSED',
     tone: 'ok',
     label: '0 错误',
     shortLabel: '0 错误',
     errorCount: 0,
-    warningCount,
+    warningCount: warningCount ?? 0,
     checkedAt,
     reason: null
   };
 }
 
-export function summarizeSuiteFormatCheck(caseFormatClassifications) {
+export function summarizeSuiteFormatCheck(caseFormatClassifications, meta = {}) {
   const list = Array.isArray(caseFormatClassifications) ? caseFormatClassifications : [];
-  const total = list.length;
+  const duplicateCaseIds = Array.isArray(meta.duplicateCaseIds) ? meta.duplicateCaseIds : [];
+  const unknownCaseIds = Array.isArray(meta.unknownCaseIds) ? meta.unknownCaseIds : [];
+  const missingCaseIds = Array.isArray(meta.missingCaseIds) ? meta.missingCaseIds : [];
+  const total = Math.max(isNonNegInt(meta.expectedCount) ? meta.expectedCount : 0, list.length);
+
   let passed = 0;
   let failed = 0;
   let invalid = 0;
+  let incomplete = 0;
   let notRun = 0;
   let totalErrors = 0;
 
@@ -185,9 +316,31 @@ export function summarizeSuiteFormatCheck(caseFormatClassifications) {
     if (c?.state === 'PASSED') passed++;
     else if (c?.state === 'FAILED') {
       failed++;
-      if (typeof c.errorCount === 'number' && c.errorCount > 0) totalErrors += c.errorCount;
+      if (isNonNegInt(c.errorCount)) totalErrors += c.errorCount;
     } else if (c?.state === 'INVALID') invalid++;
+    else if (c?.state === 'INCOMPLETE') incomplete++;
     else notRun++;
+  }
+  if (list.length < total) notRun += total - list.length;
+
+  if (duplicateCaseIds.length > 0 || unknownCaseIds.length > 0) {
+    const reasons = [];
+    if (duplicateCaseIds.length > 0) reasons.push(`重复案例：${duplicateCaseIds.join('、')}`);
+    if (unknownCaseIds.length > 0) reasons.push(`未知案例：${unknownCaseIds.join('、')}`);
+    if (missingCaseIds.length > 0) reasons.push(`缺失 ${missingCaseIds.length} 例`);
+    return {
+      state: 'INVALID',
+      tone: 'err',
+      label: `记录异常（${passed}/${total} 有效）`,
+      detail: `${reasons.join('；')}，请重新运行 benchmark`,
+      total,
+      passed,
+      failed,
+      invalid: invalid + duplicateCaseIds.length + unknownCaseIds.length,
+      incomplete,
+      notRun,
+      totalErrors
+    };
   }
 
   if (total === 0) {
@@ -200,32 +353,52 @@ export function summarizeSuiteFormatCheck(caseFormatClassifications) {
       passed: 0,
       failed: 0,
       invalid: 0,
+      incomplete: 0,
       notRun: 0,
       totalErrors: 0
     };
   }
 
   if (failed > 0 || invalid > 0) {
-    const bad = failed + invalid;
     const parts = [`${passed}/${total} 通过`];
     if (failed > 0) parts.push(`${failed} 例失败`);
     if (invalid > 0) parts.push(`${invalid} 例记录异常`);
+    if (incomplete > 0) parts.push(`${incomplete} 例不完整`);
     if (notRun > 0) parts.push(`${notRun} 例未检查`);
     return {
       state: 'FAILED',
       tone: 'err',
       label: parts.join('，'),
-      detail: totalErrors > 0 ? `累计检出 ${totalErrors} 处格式错误` : `${bad} 例未通过格式校验`,
+      detail: totalErrors > 0 ? `累计检出 ${totalErrors} 处格式错误` : '存在未通过或损坏的格式校验记录',
       total,
       passed,
       failed,
       invalid,
+      incomplete,
       notRun,
       totalErrors
     };
   }
 
-  if (passed === total) {
+  if (incomplete > 0) {
+    const parts = [`${passed}/${total} 通过`, `${incomplete} 例记录不完整`];
+    if (notRun > 0) parts.push(`${notRun} 例未检查`);
+    return {
+      state: 'INCOMPLETE',
+      tone: 'warn',
+      label: parts.join('，'),
+      detail: '缺少 errorCount 计数，请重新验证',
+      total,
+      passed,
+      failed: 0,
+      invalid: 0,
+      incomplete,
+      notRun,
+      totalErrors: 0
+    };
+  }
+
+  if (passed === total && missingCaseIds.length === 0) {
     return {
       state: 'PASSED',
       tone: 'ok',
@@ -235,6 +408,7 @@ export function summarizeSuiteFormatCheck(caseFormatClassifications) {
       passed,
       failed: 0,
       invalid: 0,
+      incomplete: 0,
       notRun: 0,
       totalErrors: 0
     };
@@ -245,11 +419,12 @@ export function summarizeSuiteFormatCheck(caseFormatClassifications) {
       state: 'PARTIAL',
       tone: 'warn',
       label: `${passed}/${total} 通过，${notRun} 例未检查`,
-      detail: '存在尚未执行格式检查的工程',
+      detail: '存在尚未执行格式检查或缺失的工程',
       total,
       passed,
       failed: 0,
       invalid: 0,
+      incomplete: 0,
       notRun,
       totalErrors: 0
     };
@@ -264,6 +439,7 @@ export function summarizeSuiteFormatCheck(caseFormatClassifications) {
     passed: 0,
     failed: 0,
     invalid: 0,
+    incomplete: 0,
     notRun,
     totalErrors: 0
   };
@@ -272,29 +448,30 @@ export function summarizeSuiteFormatCheck(caseFormatClassifications) {
 export function classifyCaseNativeVerify(headlessVerify, fallbackStatus = 'SKIPPED') {
   if (headlessVerify !== null && headlessVerify !== undefined && typeof headlessVerify !== 'object') {
     return {
-      state: 'FAILED',
+      state: 'INVALID',
       tone: 'err',
       label: '复验记录异常',
       shortLabel: '记录异常',
       rawStatus: 'CORRUPT',
+      drcState: null,
       drcCount: null,
       ratlineCount: null,
+      pourCount: null,
+      rebuiltPouredCount: null,
       verifiedAt: null,
-      reason: '原生复验数据结构损坏'
+      reason: '原生复验数据结构损坏，请重新验证'
     };
   }
 
   const rawStatus = headlessVerify?.status || fallbackStatus || 'SKIPPED';
-  const drcCount = typeof headlessVerify?.drcCount === 'number' && Number.isFinite(headlessVerify.drcCount)
-    ? headlessVerify.drcCount
+  const drcState = typeof headlessVerify?.drcState === 'string' && headlessVerify.drcState.trim()
+    ? headlessVerify.drcState.trim()
     : null;
-  const ratlineCount = typeof headlessVerify?.ratlineCount === 'number' && Number.isFinite(headlessVerify.ratlineCount)
-    ? headlessVerify.ratlineCount
-    : null;
+  const drcCount = isNonNegInt(headlessVerify?.drcCount) ? headlessVerify.drcCount : null;
+  const ratlineCount = isNonNegInt(headlessVerify?.ratlineCount) ? headlessVerify.ratlineCount : null;
+  const pourCount = isNonNegInt(headlessVerify?.pourCount) ? headlessVerify.pourCount : null;
+  const rebuiltPouredCount = isNonNegInt(headlessVerify?.rebuiltPouredCount) ? headlessVerify.rebuiltPouredCount : null;
   const verifiedAt = headlessVerify?.verifiedAt || null;
-
-  const hasDrcViolation = drcCount !== null && drcCount > 0;
-  const hasRatlineViolation = ratlineCount !== null && ratlineCount > 0;
 
   if (rawStatus === 'BRIDGE_OFFLINE' || rawStatus === 'CLI_NOT_FOUND' || rawStatus === 'UNAVAILABLE') {
     return {
@@ -303,56 +480,104 @@ export function classifyCaseNativeVerify(headlessVerify, fallbackStatus = 'SKIPP
       shortLabel: '环境不可用',
       tone: 'warn',
       rawStatus,
+      drcState,
       drcCount,
       ratlineCount,
+      pourCount,
+      rebuiltPouredCount,
       verifiedAt,
       reason: headlessVerify?.reason || (rawStatus === 'CLI_NOT_FOUND' ? '未检测到本地 lceda-pro CLI' : '本地嘉立创 EDA 桌面端桥接未连接')
     };
   }
 
-  const contradictoryPass =
-    (headlessVerify?.ok === true && (hasDrcViolation || hasRatlineViolation || rawStatus === 'FAIL' || rawStatus === 'DRC_FAILED' || rawStatus === 'RATLINE_FAILED')) ||
-    (rawStatus === 'PASS' && headlessVerify?.ok === false);
+  const hasDrcViolation = drcCount !== null && drcCount > 0;
+  const hasRatlineViolation = ratlineCount !== null && ratlineCount > 0;
+  const badDrcState = drcState !== null && drcState !== 'passed';
+  const pourIncomplete = pourCount !== null && pourCount > 0 && rebuiltPouredCount !== null && rebuiltPouredCount < pourCount;
+  const claimsPass = headlessVerify?.ok === true || rawStatus === 'PASS' || rawStatus === 'PASSED';
 
-  const explicitFail =
-    contradictoryPass ||
-    headlessVerify?.ok === false ||
+  const explicitFailStatus =
     rawStatus === 'FAIL' ||
     rawStatus === 'FAILED' ||
     rawStatus === 'DRC_FAILED' ||
     rawStatus === 'RATLINE_FAILED' ||
+    rawStatus === 'DRC_OR_RATLINE_ISSUES' ||
     rawStatus === 'COPPER_REBUILD_INCOMPLETE' ||
+    rawStatus === 'COPPER_REBUILD_FAILED' ||
     rawStatus === 'INVALID_PAYLOAD' ||
     rawStatus === 'INVOKE_FAILED' ||
     rawStatus === 'FORMAT_INVALID' ||
     rawStatus === 'ERROR' ||
+    /^UNVERIFIED_/.test(String(rawStatus));
+
+  const contradictory =
+    (claimsPass && (hasDrcViolation || hasRatlineViolation || badDrcState || pourIncomplete || explicitFailStatus || headlessVerify?.ok === false)) ||
+    (rawStatus === 'PASS' && headlessVerify?.ok === false);
+
+  const explicitFail =
+    contradictory ||
+    headlessVerify?.ok === false ||
+    explicitFailStatus ||
     hasDrcViolation ||
-    hasRatlineViolation;
+    hasRatlineViolation ||
+    badDrcState ||
+    pourIncomplete;
 
   if (explicitFail) {
+    const details = [];
+    if (hasDrcViolation) details.push(`DRC ${drcCount} 项`);
+    if (hasRatlineViolation) details.push(`飞线 ${ratlineCount} 条`);
+    if (badDrcState) details.push(`DRC 状态 ${drcState}`);
+    if (pourIncomplete) details.push(`铺铜 ${rebuiltPouredCount}/${pourCount}`);
+
     let label = 'EDA 原生复验失败';
-    if (hasDrcViolation && hasRatlineViolation) {
+    let shortLabel = '复验失败';
+    if (contradictory && (badDrcState || pourIncomplete)) {
+      label = `记录矛盾（${details.join('，')}）`;
+      shortLabel = pourIncomplete ? `记录矛盾（铺铜 ${rebuiltPouredCount}/${pourCount}）` : `记录矛盾（DRC ${drcState}）`;
+    } else if (hasDrcViolation && hasRatlineViolation) {
       label = `检出 ${drcCount} 项 DRC / ${ratlineCount} 飞线`;
+      shortLabel = label;
     } else if (hasDrcViolation) {
       label = `检出 ${drcCount} 项 DRC 违规`;
+      shortLabel = label;
     } else if (hasRatlineViolation) {
       label = `检出 ${ratlineCount} 条飞线`;
+      shortLabel = label;
+    } else if (pourIncomplete) {
+      label = `复验失败（铺铜 ${rebuiltPouredCount}/${pourCount}）`;
+      shortLabel = label;
+    } else if (badDrcState) {
+      label = `复验失败（DRC 状态 ${drcState}）`;
+      shortLabel = label;
     } else if (rawStatus === 'COPPER_REBUILD_INCOMPLETE') {
       label = '复验失败（铺铜未完全重建）';
-    } else if (contradictoryPass) {
-      label = '复验记录异常（存在矛盾）';
+      shortLabel = label;
+    } else if (contradictory) {
+      label = '复验记录矛盾';
+      shortLabel = label;
     }
+
+    const reasonParts = [];
+    if (contradictory) reasonParts.push(`原记录标 ${rawStatus} 但存在矛盾`);
+    if (details.length > 0) reasonParts.push(details.join('，'));
+    if (headlessVerify?.reason) reasonParts.push(headlessVerify.reason);
+
     return {
       state: 'FAILED',
       label,
-      shortLabel: hasDrcViolation ? `检出 ${drcCount} 项 DRC 违规` : '复验失败',
+      shortLabel,
       tone: 'err',
       rawStatus,
+      drcState,
       drcCount,
       ratlineCount,
+      pourCount,
+      rebuiltPouredCount,
       verifiedAt,
-      contradictory: contradictoryPass,
-      reason: headlessVerify?.reason || label
+      contradictory,
+      pourIncomplete,
+      reason: reasonParts.join('：') || label
     };
   }
 
@@ -363,35 +588,70 @@ export function classifyCaseNativeVerify(headlessVerify, fallbackStatus = 'SKIPP
       shortLabel: '待执行',
       tone: 'neutral',
       rawStatus,
+      drcState,
       drcCount,
       ratlineCount,
+      pourCount,
+      rebuiltPouredCount,
       verifiedAt,
       reason: '当前离线报告尚未执行嘉立创 EDA 原生重开复验'
     };
   }
 
-  if (headlessVerify?.ok === true || rawStatus === 'PASS' || rawStatus === 'PASSED') {
+  if (claimsPass) {
+    // STRICT EVIDENCE GATE: all counts & drcState & pour match MUST be explicitly present!
+    const missingFields = [];
+    if (drcState !== 'passed') missingFields.push('drcState');
+    if (drcCount === null) missingFields.push('drcCount');
+    if (ratlineCount === null) missingFields.push('ratlineCount');
+    if (pourCount === null) missingFields.push('pourCount');
+    if (pourCount !== null && pourCount > 0 && rebuiltPouredCount === null) missingFields.push('rebuiltPouredCount');
+
+    if (!headlessVerify || typeof headlessVerify !== 'object' || headlessVerify.ok !== true || missingFields.length > 0) {
+      return {
+        state: 'INCOMPLETE',
+        label: '复验记录不完整',
+        shortLabel: '记录不完整',
+        tone: 'warn',
+        rawStatus,
+        drcState,
+        drcCount,
+        ratlineCount,
+        pourCount,
+        rebuiltPouredCount,
+        verifiedAt,
+        missingFields,
+        reason: `缺少关键字段（${missingFields.join('、') || 'headlessVerify'}），无法确认零违规通过，请重新验证`
+      };
+    }
+
     return {
       state: 'PASSED',
-      label: drcCount !== null ? `DRC 通过 (${drcCount})` : 'DRC 通过',
+      label: `DRC 通过 (0)`,
       shortLabel: 'DRC 通过',
       tone: 'ok',
       rawStatus,
-      drcCount: drcCount ?? 0,
-      ratlineCount: ratlineCount ?? 0,
+      drcState,
+      drcCount: 0,
+      ratlineCount: 0,
+      pourCount,
+      rebuiltPouredCount: rebuiltPouredCount ?? 0,
       verifiedAt,
       reason: null
     };
   }
 
   return {
-    state: 'FAILED',
+    state: 'INVALID',
     label: '复验记录异常',
     shortLabel: '记录异常',
     tone: 'err',
     rawStatus: String(rawStatus),
+    drcState,
     drcCount,
     ratlineCount,
+    pourCount,
+    rebuiltPouredCount,
     verifiedAt,
     reason: `无法识别的原生复验状态：${String(rawStatus)}`
   };
@@ -399,38 +659,87 @@ export function classifyCaseNativeVerify(headlessVerify, fallbackStatus = 'SKIPP
 
 /**
  * Aggregate per-case native verification results across a benchmark suite with strict worst-case precedence:
- * FAILED > UNAVAILABLE / PARTIAL > PASSED > NOT_RUN.
+ * INVALID (duplicate/unknown IDs) > FAILED > INCOMPLETE > UNAVAILABLE / PARTIAL > PASSED > NOT_RUN.
  */
-export function summarizeSuiteNativeVerify(caseClassifications) {
+export function summarizeSuiteNativeVerify(caseClassifications, meta = {}) {
   const list = Array.isArray(caseClassifications) ? caseClassifications : [];
-  const total = list.length;
+  const duplicateCaseIds = Array.isArray(meta.duplicateCaseIds) ? meta.duplicateCaseIds : [];
+  const unknownCaseIds = Array.isArray(meta.unknownCaseIds) ? meta.unknownCaseIds : [];
+  const missingCaseIds = Array.isArray(meta.missingCaseIds) ? meta.missingCaseIds : [];
+  const total = Math.max(isNonNegInt(meta.expectedCount) ? meta.expectedCount : 0, list.length);
+
   let passed = 0;
   let failed = 0;
+  let invalid = 0;
+  let incomplete = 0;
   let unavailable = 0;
   let notRun = 0;
   let totalDrcViolations = 0;
   let totalRatlines = 0;
+  const pourFailDetails = [];
+  let contradictoryCount = 0;
 
   for (const c of list) {
     if (c?.state === 'PASSED') passed++;
     else if (c?.state === 'FAILED') {
       failed++;
-      if (typeof c.drcCount === 'number' && c.drcCount > 0) totalDrcViolations += c.drcCount;
-      if (typeof c.ratlineCount === 'number' && c.ratlineCount > 0) totalRatlines += c.ratlineCount;
-    } else if (c?.state === 'UNAVAILABLE') unavailable++;
+      if (isNonNegInt(c.drcCount) && c.drcCount > 0) totalDrcViolations += c.drcCount;
+      if (isNonNegInt(c.ratlineCount) && c.ratlineCount > 0) totalRatlines += c.ratlineCount;
+      if (c.contradictory) contradictoryCount++;
+      if (c.pourIncomplete && isNonNegInt(c.pourCount) && isNonNegInt(c.rebuiltPouredCount)) {
+        pourFailDetails.push(`铺铜 ${c.rebuiltPouredCount}/${c.pourCount}`);
+      }
+    } else if (c?.state === 'INVALID') invalid++;
+    else if (c?.state === 'INCOMPLETE') incomplete++;
+    else if (c?.state === 'UNAVAILABLE') unavailable++;
     else notRun++;
   }
+  if (list.length < total) notRun += total - list.length;
 
-  if (failed > 0) {
-    const label =
-      totalDrcViolations > 0
-        ? `检出 ${totalDrcViolations} 项 DRC 违规`
-        : totalRatlines > 0
-          ? `检出 ${totalRatlines} 条飞线`
-          : `${failed}/${total} 复验失败`;
-    const parts = [`${passed}/${total} 通过`, `${failed} 例失败`];
+  if (duplicateCaseIds.length > 0 || unknownCaseIds.length > 0) {
+    const reasons = [];
+    if (duplicateCaseIds.length > 0) reasons.push(`重复案例：${duplicateCaseIds.join('、')}`);
+    if (unknownCaseIds.length > 0) reasons.push(`未知案例：${unknownCaseIds.join('、')}`);
+    if (missingCaseIds.length > 0) reasons.push(`缺失 ${missingCaseIds.length} 例`);
+    return {
+      state: 'INVALID',
+      tone: 'err',
+      label: `记录异常（${passed}/${total} 有效）`,
+      detail: `${reasons.join('；')}，请重新运行 benchmark --verify`,
+      total,
+      passed,
+      failed,
+      invalid: invalid + duplicateCaseIds.length + unknownCaseIds.length,
+      incomplete,
+      unavailable,
+      notRun,
+      totalDrcViolations,
+      totalRatlines
+    };
+  }
+
+  if (failed > 0 || invalid > 0) {
+    let label;
+    if (totalDrcViolations > 0) {
+      label = `检出 ${totalDrcViolations} 项 DRC 违规`;
+    } else if (totalRatlines > 0) {
+      label = `检出 ${totalRatlines} 条飞线`;
+    } else if (contradictoryCount > 0 && pourFailDetails.length > 0) {
+      label = `记录矛盾（${pourFailDetails[0]}）`;
+    } else if (pourFailDetails.length > 0) {
+      label = `复验失败（${pourFailDetails[0]}）`;
+    } else if (contradictoryCount > 0) {
+      label = '复验记录矛盾';
+    } else {
+      label = `${failed + invalid}/${total} 复验失败`;
+    }
+    const parts = [`${passed}/${total} 通过`];
+    if (failed > 0) parts.push(`${failed} 例失败`);
+    if (invalid > 0) parts.push(`${invalid} 例异常`);
+    if (incomplete > 0) parts.push(`${incomplete} 例不完整`);
     if (unavailable > 0) parts.push(`${unavailable} 例环境不可用`);
     if (notRun > 0) parts.push(`${notRun} 例待执行`);
+    if (pourFailDetails.length > 0) parts.push(pourFailDetails.join('、'));
     return {
       state: 'FAILED',
       tone: 'err',
@@ -439,6 +748,8 @@ export function summarizeSuiteNativeVerify(caseClassifications) {
       total,
       passed,
       failed,
+      invalid,
+      incomplete,
       unavailable,
       notRun,
       totalDrcViolations,
@@ -446,15 +757,37 @@ export function summarizeSuiteNativeVerify(caseClassifications) {
     };
   }
 
-  if (total > 0 && passed === total) {
+  if (incomplete > 0) {
+    const parts = [`${passed}/${total} 通过`, `${incomplete} 例记录不完整`];
+    if (notRun > 0) parts.push(`${notRun} 例待执行`);
+    return {
+      state: 'INCOMPLETE',
+      tone: 'warn',
+      label: parts.join('，'),
+      detail: '关键计数或铺铜/DRC 状态字段缺失，请重新验证',
+      total,
+      passed,
+      failed: 0,
+      invalid: 0,
+      incomplete,
+      unavailable,
+      notRun,
+      totalDrcViolations: 0,
+      totalRatlines: 0
+    };
+  }
+
+  if (total > 0 && passed === total && missingCaseIds.length === 0) {
     return {
       state: 'PASSED',
       tone: 'ok',
       label: `${passed}/${total} DRC 通过`,
-      detail: '全部通过原生重开与 DRC',
+      detail: '全部通过原生重开、铺铜重建与 DRC',
       total,
       passed,
       failed: 0,
+      invalid: 0,
+      incomplete: 0,
       unavailable: 0,
       notRun: 0,
       totalDrcViolations: 0,
@@ -474,6 +807,8 @@ export function summarizeSuiteNativeVerify(caseClassifications) {
       total,
       passed,
       failed: 0,
+      invalid: 0,
+      incomplete: 0,
       unavailable,
       notRun,
       totalDrcViolations: 0,
@@ -486,10 +821,12 @@ export function summarizeSuiteNativeVerify(caseClassifications) {
       state: 'PARTIAL',
       tone: 'warn',
       label: `${passed}/${total} 通过，${notRun} 例待执行`,
-      detail: `${notRun} 例尚未执行原生复验`,
+      detail: `${notRun} 例尚未执行原生复验或缺失`,
       total,
       passed,
       failed: 0,
+      invalid: 0,
+      incomplete: 0,
       unavailable: 0,
       notRun,
       totalDrcViolations: 0,
@@ -505,6 +842,8 @@ export function summarizeSuiteNativeVerify(caseClassifications) {
     total,
     passed: 0,
     failed: 0,
+    invalid: 0,
+    incomplete: 0,
     unavailable: 0,
     notRun,
     totalDrcViolations: 0,
@@ -539,8 +878,9 @@ export function summarizeExternalBoardAudit(auditJson) {
   let schErrorCount = 0;
 
   for (const fc of checks) {
-    const ok = Boolean(fc?.ok) && !(Number(fc?.errorCount) > 0);
-    const errs = Number(fc?.errorCount) || 0;
+    const cls = classifyFormatCheck(fc);
+    const ok = cls.state === 'PASSED';
+    const errs = isNonNegInt(fc?.errorCount) ? fc.errorCount : (ok ? 0 : 1);
     const fileStr = String(fc?.file || '').toLowerCase();
     if (ok) passedFiles++;
     else failedFiles++;

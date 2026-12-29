@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { analyzeProjectFromPath, tuneProjectFromPath } from '../src/index.mjs';
 import {
+  CANONICAL_BENCHMARK_CASES,
   classifyCaseNativeVerify,
   classifyFormatCheck,
   classifyTimingStatus,
@@ -61,7 +63,17 @@ test('Generic Read-Only Reports: never leak preset DDR3L/production-board copy o
   }
 });
 
-test('4-State Native Verification Classifier: cleanly separates NOT_RUN, UNAVAILABLE, PASSED, and FAILED (3 PASS + 1 DRC FAIL)', () => {
+test('Native Verification Classifier: strict evidence completeness, contradiction rejection, and 6-state separation', () => {
+  const validPass = {
+    status: 'PASS',
+    ok: true,
+    drcState: 'passed',
+    drcCount: 0,
+    ratlineCount: 0,
+    pourCount: 2,
+    rebuiltPouredCount: 2
+  };
+
   // 1. All skipped -> NOT_RUN
   const skipped = [1, 2, 3, 4].map(() => classifyCaseNativeVerify(null, 'SKIPPED'));
   assert.equal(skipped[0].state, 'NOT_RUN');
@@ -78,19 +90,35 @@ test('4-State Native Verification Classifier: cleanly separates NOT_RUN, UNAVAIL
   assert.equal(sumOffline.state, 'UNAVAILABLE');
   assert.equal(sumOffline.label, '环境不可用（EDA 未连接）');
 
-  // 3. All pass -> PASSED
-  const allPass = [1, 2, 3, 4].map(() => classifyCaseNativeVerify({ status: 'PASS', ok: true, drcCount: 0, ratlineCount: 0 }));
+  // 3. Complete evidence all pass -> PASSED
+  const allPass = [1, 2, 3, 4].map(() => classifyCaseNativeVerify(validPass));
   const sumPass = summarizeSuiteNativeVerify(allPass);
   assert.equal(sumPass.state, 'PASSED');
   assert.equal(sumPass.tone, 'ok');
   assert.equal(sumPass.label, '4/4 DRC 通过');
 
-  // 4. Simulated mixed failure (3 PASS + 1 FAIL with 2 DRC errors) -> MUST report FAILED in red, NEVER UNAVAILABLE or NOT_RUN!
+  // 4. Incomplete counts claiming PASS -> MUST return INCOMPLETE (warn), NEVER PASSED!
+  const noCounts = classifyCaseNativeVerify({ status: 'PASS', ok: true });
+  assert.equal(noCounts.state, 'INCOMPLETE');
+  assert.equal(noCounts.tone, 'warn');
+  assert.ok(noCounts.label.includes('记录不完整'));
+  assert.ok(noCounts.reason.includes('重新验证'));
+
+  const missingPours = classifyCaseNativeVerify({ status: 'PASS', ok: true, drcState: 'passed', drcCount: 0, ratlineCount: 0 });
+  assert.equal(missingPours.state, 'INCOMPLETE');
+  assert.equal(missingPours.tone, 'warn');
+
+  const noFormatCounts = classifyFormatCheck({ ok: true });
+  assert.equal(noFormatCounts.state, 'INCOMPLETE');
+  assert.equal(noFormatCounts.tone, 'warn');
+  assert.ok(noFormatCounts.label.includes('记录不完整'));
+
+  // 5. Simulated mixed failure (3 PASS + 1 FAIL with 2 DRC errors) -> MUST report FAILED in red!
   const mixed = [
-    classifyCaseNativeVerify({ status: 'PASS', ok: true, drcCount: 0, ratlineCount: 0 }),
-    classifyCaseNativeVerify({ status: 'PASS', ok: true, drcCount: 0, ratlineCount: 0 }),
-    classifyCaseNativeVerify({ status: 'PASS', ok: true, drcCount: 0, ratlineCount: 0 }),
-    classifyCaseNativeVerify({ status: 'DRC_FAILED', ok: false, drcCount: 2, ratlineCount: 0 })
+    classifyCaseNativeVerify(validPass),
+    classifyCaseNativeVerify(validPass),
+    classifyCaseNativeVerify(validPass),
+    classifyCaseNativeVerify({ status: 'DRC_FAILED', ok: false, drcState: 'failed', drcCount: 2, ratlineCount: 0, pourCount: 2, rebuiltPouredCount: 2 })
   ];
   assert.equal(mixed[3].state, 'FAILED');
   assert.equal(mixed[3].tone, 'err');
@@ -101,17 +129,29 @@ test('4-State Native Verification Classifier: cleanly separates NOT_RUN, UNAVAIL
   assert.equal(sumFail.label, '检出 2 项 DRC 违规');
   assert.equal(sumFail.totalDrcViolations, 2);
 
-  // 5. Partial copper rebuild failure -> FAILED
+  // 6. Contradictory PASS with drcState='failed' and rebuiltPouredCount=0 (of 2) -> FAILED (red) naming 铺铜 0/2!
+  const badDrcPour = classifyCaseNativeVerify({
+    ...validPass,
+    drcState: 'failed',
+    rebuiltPouredCount: 0
+  });
+  assert.equal(badDrcPour.state, 'FAILED');
+  assert.equal(badDrcPour.tone, 'err');
+  assert.equal(badDrcPour.contradictory, true);
+  assert.ok(badDrcPour.label.includes('铺铜 0/2'));
+  assert.ok(badDrcPour.label.includes('记录矛盾'));
+
+  // 7. Partial copper rebuild failure -> FAILED
   const partialPour = classifyCaseNativeVerify({ status: 'COPPER_REBUILD_INCOMPLETE', ok: false, drcCount: 0, ratlineCount: 0 });
   assert.equal(partialPour.state, 'FAILED');
   assert.equal(partialPour.tone, 'err');
 
-  // 6. Contradictory ok:true with drcCount>0 or corrupt record -> MUST report FAILED (red), never green!
-  const contradict = classifyCaseNativeVerify({ status: 'PASS', ok: true, drcCount: 2, ratlineCount: 0 });
+  // 8. Contradictory ok:true with drcCount>0 or corrupt non-object record -> err, never green!
+  const contradict = classifyCaseNativeVerify({ ...validPass, drcCount: 2 });
   assert.equal(contradict.state, 'FAILED');
   assert.equal(contradict.tone, 'err');
   const corrupt = classifyCaseNativeVerify('corrupted-string');
-  assert.equal(corrupt.state, 'FAILED');
+  assert.equal(corrupt.state, 'INVALID');
   assert.equal(corrupt.tone, 'err');
 });
 
@@ -492,5 +532,270 @@ test('Round-5 P0-3 / P1-1 / P1-3 Template Invariants: 2-row mobile topbar, zoom-
   } finally {
     fs.rmSync(out2, { recursive: true, force: true });
     fs.rmSync(out4, { recursive: true, force: true });
+  }
+});
+
+test('Final Audit P0-1: All 7 Verification Fault Probes + Unknown-ID & Cross-Batch Guards on buildLiveStatusPayload', () => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_p01_probes_'));
+  try {
+    const batchTs = '2026-12-29T02:45:00.000Z';
+    const specs = [
+      {
+        caseId: CANONICAL_BENCHMARK_CASES[0],
+        profile: 'DDR3L-1600',
+        timingAfter: 'PASS',
+        byteLaneCount: 2,
+        byteLanePs: 0,
+        addrCmdPs: 0,
+        tBranchPs: 0,
+        splitNets: 0,
+        errorCount: 0,
+        pourCount: 2
+      },
+      {
+        caseId: CANONICAL_BENCHMARK_CASES[1],
+        profile: 'DDR3L-1600',
+        timingAfter: 'PASS',
+        byteLaneCount: 0,
+        byteLanePs: 0,
+        addrCmdPs: 2.56,
+        tBranchPs: 0,
+        splitNets: 0,
+        errorCount: 0,
+        pourCount: 2
+      },
+      {
+        caseId: CANONICAL_BENCHMARK_CASES[2],
+        profile: 'LPDDR4-3200',
+        timingAfter: 'PASS',
+        byteLaneCount: 1,
+        byteLanePs: 0,
+        addrCmdPs: 0,
+        tBranchPs: 0,
+        splitNets: 0,
+        errorCount: 0,
+        pourCount: 2
+      },
+      {
+        caseId: CANONICAL_BENCHMARK_CASES[3],
+        profile: 'DDR4-2400',
+        timingAfter: 'FAIL',
+        byteLaneCount: 1,
+        byteLanePs: 15.72,
+        addrCmdPs: 0,
+        tBranchPs: 0,
+        splitNets: 5,
+        errorCount: 6,
+        pourCount: 3
+      }
+    ];
+
+    const baseRows = specs.map((s) => {
+      const caseDir = path.join(workDir, `${s.caseId}_tuned`);
+      fs.mkdirSync(caseDir, { recursive: true });
+      const htmlPath = path.join(caseDir, 'ddr-tunepro-report.html');
+      const jsonPath = path.join(caseDir, 'ddr-tunepro-report.json');
+      const fmt = { ok: true, errorCount: 0, warningCount: 0, checkedAt: batchTs };
+      const hv = {
+        status: 'PASS',
+        ok: true,
+        drcState: 'passed',
+        drcCount: 0,
+        ratlineCount: 0,
+        pourCount: s.pourCount,
+        rebuiltPouredCount: s.pourCount,
+        verifiedAt: batchTs
+      };
+      fs.writeFileSync(htmlPath, '<!doctype html>', 'utf8');
+      fs.writeFileSync(
+        jsonPath,
+        JSON.stringify(
+          {
+            generatedAt: batchTs,
+            profile: s.profile,
+            verdicts: { timingAfter: s.timingAfter, nativeVerify: 'PASS' },
+            before: { byteLaneWorstSkewPs: s.caseId.includes('case3') ? 49.26 : 30.77 },
+            after: {
+              status: s.timingAfter,
+              byteLaneCount: s.byteLaneCount,
+              byteLaneWorstSkewPs: s.byteLanePs,
+              intraPairWorstSkewPs: 0,
+              addrCmdWorstSkewPs: s.addrCmdPs,
+              tBranchWorstAsymPs: s.tBranchPs,
+              splitCrossingNetCount: s.splitNets,
+              disconnectedNetCount: 0,
+              errorCount: s.errorCount
+            },
+            formatCheck: fmt,
+            headlessVerify: hv
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+      return {
+        case: s.caseId,
+        generatedAt: batchTs,
+        profile: s.profile,
+        verdicts: { timingAfter: s.timingAfter, nativeVerify: 'PASS' },
+        byteLanePs: `30.77 -> ${s.byteLanePs}`,
+        intraPairPs: '0 -> 0',
+        addrCmdPs: `39.24 -> ${s.addrCmdPs}`,
+        tBranchAsymPs: `0 -> ${s.tBranchPs}`,
+        splitNets: s.splitNets,
+        formatCheck: fmt,
+        headlessVerify: hv,
+        reportHtml: htmlPath
+      };
+    });
+
+    const evalProbe = (name, mutator) => {
+      const rows = mutator(structuredClone(baseRows));
+      const p = path.join(workDir, `probe-${name}.json`);
+      fs.writeFileSync(p, JSON.stringify(rows, null, 2), 'utf8');
+      return buildLiveStatusPayload({ summaryPath: p, outputRoot: workDir });
+    };
+
+    // 1. control
+    const pCtrl = evalProbe('control', (x) => x);
+    assert.equal(pCtrl.suiteIntegrity.ok, true);
+    assert.equal(pCtrl.formatSummary.state, 'PASSED');
+    assert.equal(pCtrl.formatSummary.label, '4 / 4 通过');
+    assert.equal(pCtrl.nativeSummary.state, 'PASSED');
+    assert.equal(pCtrl.nativeSummary.label, '4/4 DRC 通过');
+    assert.equal(pCtrl.byCase[CANONICAL_BENCHMARK_CASES[3]].timing.state, 'FAIL');
+    assert.equal(pCtrl.byCase[CANONICAL_BENCHMARK_CASES[3]].timing.actualPs, 15.72);
+
+    // 2. no-counts -> INCOMPLETE (warn), NEVER 4/4 PASSED or 0 错误
+    const pNoCnt = evalProbe('no-counts', (x) => {
+      x[0].headlessVerify = { status: 'PASS', ok: true };
+      x[0].formatCheck = { ok: true };
+      return x;
+    });
+    assert.equal(pNoCnt.formatSummary.state, 'INCOMPLETE');
+    assert.equal(pNoCnt.formatSummary.tone, 'warn');
+    assert.ok(pNoCnt.formatSummary.label.includes('记录不完整'));
+    assert.equal(pNoCnt.nativeSummary.state, 'INCOMPLETE');
+    assert.equal(pNoCnt.nativeSummary.tone, 'warn');
+    assert.ok(pNoCnt.nativeSummary.label.includes('记录不完整'));
+    assert.equal(pNoCnt.byCase[CANONICAL_BENCHMARK_CASES[0]].format.state, 'INCOMPLETE');
+    assert.equal(pNoCnt.byCase[CANONICAL_BENCHMARK_CASES[0]].native.state, 'INCOMPLETE');
+
+    // 3. bad-drc-and-pour -> FAILED (red), explicitly names 铺铜 0/2
+    const pBadPour = evalProbe('bad-drc-and-pour', (x) => {
+      Object.assign(x[0].headlessVerify, { drcState: 'failed', rebuiltPouredCount: 0 });
+      return x;
+    });
+    assert.equal(pBadPour.nativeSummary.state, 'FAILED');
+    assert.equal(pBadPour.nativeSummary.tone, 'err');
+    assert.ok(pBadPour.nativeSummary.label.includes('铺铜 0/2'));
+    assert.equal(pBadPour.byCase[CANONICAL_BENCHMARK_CASES[0]].native.state, 'FAILED');
+    assert.equal(pBadPour.byCase[CANONICAL_BENCHMARK_CASES[0]].native.tone, 'err');
+    assert.ok(pBadPour.byCase[CANONICAL_BENCHMARK_CASES[0]].native.label.includes('铺铜 0/2'));
+
+    // 4. false-timing-pass -> Case 4 summary PASS vs detail FAIL (15.72 ps > 12 ps, +3.72 ps)
+    const pFalseTiming = evalProbe('false-timing-pass', (x) => {
+      x[3].verdicts.timingAfter = 'PASS';
+      return x;
+    });
+    const c4Timing = pFalseTiming.byCase[CANONICAL_BENCHMARK_CASES[3]].timing;
+    assert.equal(c4Timing.state, 'FAIL');
+    assert.equal(c4Timing.tone, 'err');
+    assert.equal(c4Timing.label, '摘要与明细冲突');
+    assert.equal(c4Timing.contradictory, true);
+    assert.ok(c4Timing.reason.includes('15.72'));
+    assert.ok(c4Timing.reason.includes('12'));
+    assert.ok(c4Timing.reason.includes('3.72'));
+
+    // 5. missing-case4 -> denominator preserved as 3/4, PARTIAL
+    const pMissing = evalProbe('missing-case4', (x) => x.slice(0, 3));
+    assert.equal(pMissing.totalBenchmarks, 3);
+    assert.equal(pMissing.formatSummary.total, 4);
+    assert.equal(pMissing.formatSummary.passed, 3);
+    assert.equal(pMissing.formatSummary.state, 'PARTIAL');
+    assert.ok(pMissing.formatSummary.label.includes('3/4'));
+    assert.equal(pMissing.nativeSummary.total, 4);
+    assert.equal(pMissing.nativeSummary.passed, 3);
+    assert.equal(pMissing.nativeSummary.state, 'PARTIAL');
+    assert.ok(pMissing.nativeSummary.label.includes('3/4'));
+
+    // 6. duplicate-case1 -> INVALID (red) on BOTH formatSummary & nativeSummary
+    const pDup = evalProbe('duplicate-case1', (x) => [x[0], x[1], x[2], x[0]]);
+    assert.equal(pDup.suiteIntegrity.ok, false);
+    assert.deepEqual(pDup.suiteIntegrity.duplicateCaseIds, [CANONICAL_BENCHMARK_CASES[0]]);
+    assert.equal(pDup.formatSummary.state, 'INVALID');
+    assert.equal(pDup.formatSummary.tone, 'err');
+    assert.equal(pDup.nativeSummary.state, 'INVALID');
+    assert.equal(pDup.nativeSummary.tone, 'err');
+    assert.equal(pDup.byCase[CANONICAL_BENCHMARK_CASES[0]].duplicate, true);
+
+    // 7. positive-drc -> FAILED (red), 2 DRC violations
+    const pPosDrc = evalProbe('positive-drc', (x) => {
+      x[0].headlessVerify.drcCount = 2;
+      return x;
+    });
+    assert.equal(pPosDrc.nativeSummary.state, 'FAILED');
+    assert.equal(pPosDrc.nativeSummary.tone, 'err');
+    assert.equal(pPosDrc.nativeSummary.label, '检出 2 项 DRC 违规');
+    assert.equal(pPosDrc.nativeSummary.totalDrcViolations, 2);
+
+    // 8. unknown case ID -> INVALID (red)
+    const pUnknown = evalProbe('unknown-id', (x) => [...x.slice(0, 3), { ...x[3], case: 'case99_unknown' }]);
+    assert.equal(pUnknown.suiteIntegrity.ok, false);
+    assert.deepEqual(pUnknown.suiteIntegrity.unknownCaseIds, ['case99_unknown']);
+    assert.equal(pUnknown.formatSummary.state, 'INVALID');
+    assert.equal(pUnknown.nativeSummary.state, 'INVALID');
+
+    // 9. cross-batch timestamp mismatch -> refuses stale detail stitching (INVALID)
+    const pBatch = evalProbe('cross-batch', (x) => {
+      x[0].generatedAt = '2026-12-29T03:30:00.000Z';
+      return x;
+    });
+    assert.equal(pBatch.byCase[CANONICAL_BENCHMARK_CASES[0]].timing.state, 'INVALID');
+    assert.equal(pBatch.byCase[CANONICAL_BENCHMARK_CASES[0]].format.state, 'INVALID');
+    assert.equal(pBatch.byCase[CANONICAL_BENCHMARK_CASES[0]].native.state, 'INVALID');
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('Final Audit P0-1/P0-2: Browser Verify & Demo Recorder Pre-Flight Guards + Non-Zero Failure Self-Test', () => {
+  const emptyOut = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_empty_out_'));
+  try {
+    // Running browser-e2e-verify before generating reports must exit non-zero cleanly with Chinese guide (no TypeError crash)
+    const rBrowser = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts/browser-e2e-verify.mjs'), '--output-root', emptyOut],
+      { encoding: 'utf8' }
+    );
+    assert.notEqual(rBrowser.status, 0, 'browser-e2e-verify must exit non-zero when reports are missing');
+    const browserOut = `${rBrowser.stdout}\n${rBrowser.stderr}`;
+    assert.ok(browserOut.includes('npm run benchmarks:run'), 'Must instruct user to run benchmarks:run');
+    assert.ok(browserOut.includes('npm run external:reports'), 'Must instruct user to run external:reports');
+    assert.equal(browserOut.includes('getBoundingClientRect'), false, 'Must not crash with null DOM TypeError');
+
+    // Intentional broken-expectation negative self-test must exit non-zero
+    const rSelfFail = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts/browser-e2e-verify.mjs'), '--self-test-fail'],
+      { encoding: 'utf8' }
+    );
+    assert.notEqual(rSelfFail.status, 0, '--self-test-fail must exit non-zero to prove assertion enforcement');
+    const selfOut = `${rSelfFail.stdout}\n${rSelfFail.stderr}`;
+    assert.ok(selfOut.includes('SELF_TEST_INTENTIONAL_FAILURE'), 'Self-test output must clearly report triggered failure');
+
+    // Running record-demo-video before generating reports must also fail cleanly with Chinese instructions
+    const rRec = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts/record-demo-video.mjs'), '--output-root', emptyOut],
+      { encoding: 'utf8' }
+    );
+    assert.notEqual(rRec.status, 0, 'record-demo-video must exit non-zero when reports are missing');
+    const recOut = `${rRec.stdout}\n${rRec.stderr}`;
+    assert.ok(recOut.includes('npm run benchmarks:run'), 'Recorder pre-flight must list benchmarks:run');
+    assert.ok(recOut.includes('npm run external:reports'), 'Recorder pre-flight must list external:reports');
+  } finally {
+    fs.rmSync(emptyOut, { recursive: true, force: true });
   }
 });

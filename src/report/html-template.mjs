@@ -2413,16 +2413,20 @@ export function renderReportHtml(data) {
         reason: ''
       };
       const fc = D.formatClassified || (D.formatCheck
-        ? (D.formatCheck.ok ? { state: 'PASSED', tone: 'ok', label: '0 错误', checkedAt: D.formatCheck.checkedAt } : { state: 'FAILED', tone: 'err', label: '格式检查失败（' + (D.formatCheck.errorCount ?? '?') + ' 处错误）', checkedAt: D.formatCheck.checkedAt })
-        : { state: 'NOT_RUN', tone: 'neutral', label: '未检查', checkedAt: null });
-      const nc = D.nativeClassified || { state: 'NOT_RUN', label: 'EDA 复验待执行', tone: 'neutral', verifiedAt: null };
+        ? (D.formatCheck.ok === true && typeof D.formatCheck.errorCount === 'number' && Number.isInteger(D.formatCheck.errorCount) && D.formatCheck.errorCount === 0
+          ? { state: 'PASSED', tone: 'ok', label: '0 错误', checkedAt: D.formatCheck.checkedAt, reason: null }
+          : D.formatCheck.ok === false || (typeof D.formatCheck.errorCount === 'number' && D.formatCheck.errorCount > 0)
+            ? { state: 'FAILED', tone: 'err', label: '格式检查失败（' + (D.formatCheck.errorCount ?? '?') + ' 处错误）', checkedAt: D.formatCheck.checkedAt, reason: '格式检查未通过' }
+            : { state: 'INCOMPLETE', tone: 'warn', label: '格式记录不完整', checkedAt: D.formatCheck.checkedAt, reason: '缺少 errorCount 计数，请重新验证' })
+        : { state: 'NOT_RUN', tone: 'neutral', label: '未检查', checkedAt: null, reason: null });
+      const nc = D.nativeClassified || { state: 'NOT_RUN', label: 'EDA 复验待执行', tone: 'neutral', verifiedAt: null, reason: null };
       const toneCls = (t) => t === 'ok' ? 'c-ok' : t === 'err' ? 'c-err' : t === 'warn' ? 'c-warn' : '';
       const verifyHtml =
         '<div><h3 class="sub-h"><span>校验与验证记录（三维度独立分列）</span><span class="mono" style="font-size:13px;color:var(--muted);font-weight:400">' + fmtDate(D.meta.generatedAt) + '</span></h3>' +
         '<div class="verify-grid">' +
           '<div class="v-card"><div class="vk">时序计算</div><div class="vv ' + toneCls(tc.tone) + '">' + escH(tc.label) + '</div><div class="vs">' + escH(tc.reason || (D.meta.hasTuning ? '已完成调优后复算' : '只读物理飞行时间分析')) + '</div></div>' +
-          '<div class="v-card"><div class="vk">格式检查</div><div class="vv ' + toneCls(fc.tone) + '">' + escH(fc.state === 'PASSED' ? '通过（0 错误）' : fc.label) + '</div><div class="vs">' + (fc.checkedAt ? fmtDate(fc.checkedAt) : 'lceda-pro format validate') + '</div></div>' +
-          '<div class="v-card"><div class="vk">EDA 原生复验</div><div class="vv ' + toneCls(nc.tone) + '">' + escH(nc.state === 'NOT_RUN' ? 'EDA 复验待执行' : nc.label) + '</div><div class="vs">' + escH(nc.verifiedAt ? fmtDate(nc.verifiedAt) : (nc.reason || '连接桌面端后可加 --verify 执行')) + '</div></div>' +
+          '<div class="v-card"><div class="vk">格式检查</div><div class="vv ' + toneCls(fc.tone) + '">' + escH(fc.state === 'PASSED' ? '通过（0 错误）' : fc.label) + '</div><div class="vs">' + escH(fc.reason || (fc.checkedAt ? fmtDate(fc.checkedAt) : 'lceda-pro format validate')) + '</div></div>' +
+          '<div class="v-card"><div class="vk">EDA 原生复验</div><div class="vv ' + toneCls(nc.tone) + '">' + escH(nc.state === 'NOT_RUN' ? 'EDA 复验待执行' : nc.label) + '</div><div class="vs">' + escH(nc.reason || (nc.verifiedAt ? fmtDate(nc.verifiedAt) : '连接桌面端后可加 --verify 执行')) + '</div></div>' +
           '<div class="v-card"><div class="vk">未修改区域校验</div><div class="vv ' + (D.integrityGuard?.verified ? 'c-ok' : '') + '">' + (D.integrityGuard ? (D.integrityGuard.verified ? '未修改区域校验通过' : '校验异常') : '只读分析模式') + '</div><div class="vs">' + (D.integrityGuard ? 'SHA-256 保护 ' + D.integrityGuard.protectedPrimitiveCount + ' 项图元' : '未修改源工程') + '</div></div>' +
         '</div></div>';
 
