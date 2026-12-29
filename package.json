@@ -1,0 +1,43 @@
+{
+  "name": "ddr-tunepro",
+  "version": "1.2.1",
+  "description": "Deterministic DDR / High-Speed Parallel Bus Timing Budget, Topology Analysis & Closed-Loop Tangent-Arc Meander Tuning Engine for JLCEDA Pro (.eprj3)",
+  "type": "module",
+  "main": "src/index.mjs",
+  "bin": {
+    "ddr-tunepro": "bin/ddr-tunepro.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/physics.test.mjs test/geometry.test.mjs test/validation-cross-check.test.mjs test/safety-and-robustness.test.mjs test/report-and-workbench.test.mjs test/external-orangecrab.test.mjs test/ngspice-crosscheck.test.mjs",
+    "test:e2e": "node --test test/mcp.test.mjs test/e2e-benchmarks.test.mjs",
+    "test:all": "node --test test/physics.test.mjs test/geometry.test.mjs test/validation-cross-check.test.mjs test/safety-and-robustness.test.mjs test/report-and-workbench.test.mjs test/external-orangecrab.test.mjs test/ngspice-crosscheck.test.mjs test/mcp.test.mjs test/e2e-benchmarks.test.mjs",
+    "validate:ngspice": "node scripts/run-ngspice-crosscheck.mjs",
+    "benchmarks:generate": "node src/benchmarks/generate-benchmarks.mjs",
+    "benchmarks:run": "node bin/ddr-tunepro.mjs benchmark --all",
+    "external:reports": "node scripts/generate-external-reports.mjs",
+    "verify:browser": "node scripts/browser-e2e-verify.mjs",
+    "record:demo": "node scripts/record-demo-video.mjs",
+    "workbench": "node bin/ddr-tunepro.mjs serve",
+    "doctor": "node bin/ddr-tunepro.mjs doctor",
+    "mcp": "node bin/ddr-tunepro.mjs mcp"
+  },
+  "keywords": [
+    "jlceda",
+    "easyeda",
+    "eprj3",
+    "ddr",
+    "ddr3",
+    "ddr4",
+    "lpddr4",
+    "pcb",
+    "signal-integrity",
+    "length-tuning",
+    "fly-by",
+    "mcp",
+    "eda-tool"
+  ],
+  "license": "MIT"
+}
