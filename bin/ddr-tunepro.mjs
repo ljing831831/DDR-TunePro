@@ -189,6 +189,7 @@ function main() {
       stackup: flags.stackup || null,
       netRules,
       applyTerminationPatch: !flags['no-patch-termination'],
+      checkFormat: Boolean(flags.verify || flags['check-format']),
       verifyNative: Boolean(flags.verify),
       reportHtml: !flags['no-html']
     });
@@ -210,6 +211,7 @@ function main() {
           })),
           appliedSchPatches: res.writeResult.appliedSchPatches,
           integrityGuard: res.writeResult.integrityGuard,
+          formatCheck: res.formatCheck,
           headlessVerify: res.headlessVerify
             ? {
                 status: res.headlessVerify.status,
@@ -218,6 +220,7 @@ function main() {
                 drcCount: res.headlessVerify.drcCount,
                 ratlineCount: res.headlessVerify.ratlineCount,
                 copperRebuilt: res.headlessVerify.copperRebuilt,
+                pourCount: res.headlessVerify.pourCount,
                 rebuiltPouredCount: res.headlessVerify.rebuiltPouredCount
               }
             : null

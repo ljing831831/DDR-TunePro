@@ -1,39 +1,138 @@
 #!/usr/bin/env node
 /**
- * DDR-TunePro v1.2.1 — Zero-Dependency End-to-End Demo Video Recorder (Chrome CDP + Native H.264 MP4).
+ * DDR-TunePro v1.2.1 — Zero-Dependency Demo Video Recorder (Chrome CDP + Native MP4).
  *
- * Captures 100% live real-browser frames of the DDR-TunePro workbench at 1600x900 (16:9 HD),
- * overlays synchronized Chinese subtitles + chapter badges + opening/closing title cards,
- * and encodes a universally playable H.264 MP4 (`video/mp4;codecs=avc1.640028`) directly via
- * Chrome's native MediaRecorder — zero ffmpeg or third-party dependencies required!
+ * Produces a segmented demonstration driven by live workbench operations ("基于真实工作台操作的分段演示"),
+ * including a continuous live execution clip of `ddr-tunepro tune --verify` (project generation,
+ * format validation, native JLCEDA Pro reopen, copper pour rebuild, and DRC detail).
+ *
+ * Strict evidence invariants:
+ * - Zero hardcoded test / DRC / SPICE counts: all summary card numbers are read dynamically from
+ *   the provided `--test-log`, `--summary`, and `--ngspice-json` artifacts. Missing or skipped items
+ *   are explicitly displayed as `未验证` / `跳过` / `环境不可用`, never fabricated as PASS.
+ * - Pre-flight checks verify Node >= 22 (WebSocket) and all 7 offline reports exist before launch.
+ * - Title cards omit bottom subtitle overlays so footers and Case 4 boundary explanations are never occluded.
+ * - Inspects actual MP4 stsd video codec box (`avc1` / `vp09` / etc.) and reports exact container codec.
  *
  * Usage:
- *   node scripts/record-demo-video.mjs --out ../DDR-TunePro_投稿材料/DDR-TunePro_演示视频_v1.2.1.mp4
+ *   node scripts/record-demo-video.mjs \
+ *     --out <path.mp4> \
+ *     [--output-root output] \
+ *     [--summary output/benchmarks/benchmark-summary.json] \
+ *     [--test-log <npm-test-all.log>] \
+ *     [--ngspice-json docs/validation/ngspice-crosscheck.json | --no-ngspice] \
+ *     [--run-live-eda-clip] \
+ *     [--require-native-pass]
  */
 
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createWorkbenchServer } from '../src/workbench/server.mjs';
+import { buildLiveStatusPayload, createWorkbenchServer } from '../src/workbench/server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 
+const REQUIRED_REPORTS = [
+  'benchmarks/case1_ddr3l_flyby_6layer_tuned/ddr-tunepro-report.html',
+  'benchmarks/case2_ddr3_tbranch_termination_tuned/ddr-tunepro-report.html',
+  'benchmarks/case3_lpddr4_crosslayer_trap_tuned/ddr-tunepro-report.html',
+  'benchmarks/case4_adversarial_split_congested_tuned/ddr-tunepro-report.html',
+  'orangecrab_audit.html',
+  'antmicro_lpddr4_audit.html',
+  'butterstick_r10_audit.html'
+];
+
 function parseArgs(argv) {
   const out = {
     outPath: path.join(REPO_ROOT, 'output', 'DDR-TunePro_demo_1600x900.mp4'),
+    outputRoot: path.join(REPO_ROOT, 'output'),
+    summaryPath: null,
+    ngspicePath: path.join(REPO_ROOT, 'docs/validation/ngspice-crosscheck.json'),
+    noNgspice: false,
+    testLogPath: null,
+    runLiveEdaClip: true,
+    requireNativePass: false,
+    previewDir: null,
     port: 18781,
     fps: 20
   };
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--out' && argv[i + 1]) out.outPath = path.resolve(argv[++i]);
-    else if (argv[i] === '--port' && argv[i + 1]) out.port = Number(argv[++i]) || 18781;
-    else if (argv[i] === '--fps' && argv[i + 1]) out.fps = Number(argv[++i]) || 20;
+    const a = argv[i];
+    if (a === '--out' && argv[i + 1]) out.outPath = path.resolve(argv[++i]);
+    else if (a === '--output-root' && argv[i + 1]) out.outputRoot = path.resolve(argv[++i]);
+    else if (a === '--summary' && argv[i + 1]) out.summaryPath = path.resolve(argv[++i]);
+    else if (a === '--ngspice-json' && argv[i + 1]) out.ngspicePath = path.resolve(argv[++i]);
+    else if (a === '--no-ngspice') out.noNgspice = true;
+    else if (a === '--test-log' && argv[i + 1]) out.testLogPath = path.resolve(argv[++i]);
+    else if (a === '--skip-live-eda-clip') out.runLiveEdaClip = false;
+    else if (a === '--run-live-eda-clip') out.runLiveEdaClip = true;
+    else if (a === '--require-native-pass') out.requireNativePass = true;
+    else if (a === '--preview-dir' && argv[i + 1]) out.previewDir = path.resolve(argv[++i]);
+    else if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]) || 18781;
+    else if (a === '--fps' && argv[i + 1]) out.fps = Number(argv[++i]) || 20;
+  }
+  if (!out.summaryPath) {
+    out.summaryPath = path.join(out.outputRoot, 'benchmarks', 'benchmark-summary.json');
   }
   return out;
+}
+
+function checkPrerequisites(outputRoot, summaryPath) {
+  if (typeof WebSocket !== 'function' || typeof fetch !== 'function') {
+    console.error('[前置检查失败] scripts/record-demo-video.mjs 需要 Node.js >= 22（全局 WebSocket 与 fetch）。');
+    console.error(`当前 Node.js 版本：${process.version}。基础 CLI 仅需 Node.js >= 20。`);
+    process.exit(2);
+  }
+  const missing = REQUIRED_REPORTS.filter((rel) => !fs.existsSync(path.join(outputRoot, rel)));
+  if (!fs.existsSync(summaryPath)) missing.unshift(summaryPath);
+  if (missing.length > 0) {
+    console.error('[前置检查失败] 缺少离线报告或基准汇总文件，无法录制演示视频：');
+    for (const m of missing) console.error(`  - ${m}`);
+    console.error('\n请先生成全部 7 份离线报告后再运行录制：');
+    console.error('  1. npm run benchmarks:run');
+    console.error('  2. npm run external:reports');
+    console.error('（如需录制 4/4 原生复验通过，请在连接嘉立创 EDA 桌面端后运行：node bin/ddr-tunepro.mjs benchmark --verify）');
+    process.exit(2);
+  }
+}
+
+function readTextAutoEncoding(filePath) {
+  const buf = fs.readFileSync(filePath);
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.slice(2).toString('utf16le');
+  }
+  if (buf.length >= 4 && buf[1] === 0x00 && buf[3] === 0x00) {
+    return buf.toString('utf16le');
+  }
+  return buf.toString('utf8');
+}
+
+function parseNodeTestLog(logPath) {
+  if (!logPath || !fs.existsSync(logPath)) return null;
+  const txt = readTextAutoEncoding(logPath);
+  const getNum = (key) => {
+    const m = txt.match(new RegExp(`^[ℹ#]\\s+${key}\\s+(\\d+)`, 'm'));
+    return m ? Number(m[1]) : null;
+  };
+  const tests = getNum('tests');
+  const pass = getNum('pass');
+  const fail = getNum('fail');
+  const skipped = getNum('skipped');
+  if (tests === null || pass === null) return null;
+  const ngspiceSkipped = /ngspice_con not found|SKIP.*ngspice|skipped\s+1/i.test(txt) && /ngspice/i.test(txt);
+  return { tests, pass, fail: fail ?? 0, skipped: skipped ?? 0, ngspiceSkipped };
+}
+
+function detectMp4VideoCodec(filePath) {
+  const buf = fs.readFileSync(filePath);
+  for (const fourcc of ['avc1', 'hvc1', 'hev1', 'vp09', 'vp08', 'av01']) {
+    if (buf.includes(Buffer.from(fourcc, 'ascii'))) return fourcc;
+  }
+  return 'unknown';
 }
 
 function findChrome() {
@@ -42,6 +141,7 @@ function findChrome() {
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
     '/usr/bin/google-chrome',
     '/usr/bin/chromium'
   ].filter(Boolean);
@@ -52,6 +152,180 @@ function findChrome() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function runLiveTuneVerifyClip() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_live_clip_'));
+  const outDir = path.join(tmpRoot, 'case3_live_tuned');
+  const cmdDisplay = 'node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out <tmp> --verify';
+  const t0 = Date.now();
+  const proc = spawnSync(
+    process.execPath,
+    [
+      path.join(REPO_ROOT, 'bin/ddr-tunepro.mjs'),
+      'tune',
+      path.join(REPO_ROOT, 'examples/case3_lpddr4_crosslayer_trap'),
+      '--out',
+      outDir,
+      '--overwrite',
+      '--verify'
+    ],
+    { cwd: REPO_ROOT, encoding: 'utf8', timeout: 90000 }
+  );
+  const elapsedSec = +((Date.now() - t0) / 1000).toFixed(2);
+  let parsed = null;
+  try {
+    const raw = (proc.stdout || '').trim();
+    const startIdx = raw.indexOf('{');
+    if (startIdx >= 0) parsed = JSON.parse(raw.slice(startIdx));
+  } catch {}
+  const repJsonPath = path.join(outDir, 'ddr-tunepro-report.json');
+  if (fs.existsSync(repJsonPath)) {
+    try {
+      const repJson = JSON.parse(fs.readFileSync(repJsonPath, 'utf8'));
+      parsed = {
+        ...(parsed || {}),
+        verdicts: repJson.verdicts || parsed?.verdicts || null,
+        before: repJson.before || parsed?.before || null,
+        after: repJson.after || parsed?.after || null,
+        formatCheck: repJson.formatCheck || parsed?.formatCheck || null,
+        headlessVerify: repJson.headlessVerify || parsed?.headlessVerify || null,
+        integrityGuard: repJson.integrityGuard || parsed?.integrityGuard || null
+      };
+    } catch {}
+  }
+  let generatedFiles = [];
+  try {
+    if (fs.existsSync(outDir)) {
+      generatedFiles = fs.readdirSync(outDir).sort();
+    }
+  } catch {}
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+
+  return {
+    cmdDisplay,
+    exitCode: proc.status,
+    elapsedSec,
+    parsed,
+    generatedFiles
+  };
+}
+
+function buildLiveCliClipHtml(clip) {
+  const hv = clip.parsed?.headlessVerify || null;
+  const fc = clip.parsed?.formatCheck || null;
+  const ig = clip.parsed?.integrityGuard || null;
+  const nativeOk = hv?.status === 'PASS' && hv?.ok === true && hv?.drcState === 'passed' && hv?.drcCount === 0 && hv?.ratlineCount === 0;
+  const nativeColor = nativeOk ? '#5ee6d2' : hv?.status === 'BRIDGE_OFFLINE' || hv?.status === 'CLI_NOT_FOUND' ? '#fbbf24' : '#f87171';
+  const lines = [
+    { cls: 'cmd', text: `$ ${clip.cmdDisplay}` },
+    { cls: 'dim', text: `[1/4] 读取原工程并建立独立输出副本（不修改原目录）...` },
+    { cls: 'ok', text: `      输出目录文件：${(clip.generatedFiles || []).join('  ') || '(无)'}` },
+    { cls: 'ok', text: `      物理时延调优：timingBefore=${clip.parsed?.verdicts?.timingBefore || '?'} -> timingAfter=${clip.parsed?.verdicts?.timingAfter || '?'} (byteLane ${clip.parsed?.before?.byteLaneWorstSkewPs ?? '?'} -> ${clip.parsed?.after?.byteLaneWorstSkewPs ?? '?'} ps)` },
+    { cls: 'ok', text: `[2/4] 双 SHA-256 完整性保护：verified=${String(ig?.verified ?? '?')} · 锁定未改图元 ${ig?.protectedPrimitiveCount ?? '?'} 项` },
+    {
+      cls: fc?.ok && fc?.errorCount === 0 ? 'ok' : 'warn',
+      text: `[3/4] 嘉立创 EDA 格式校验：ok=${String(fc?.ok ?? '?')} · errorCount=${fc?.errorCount ?? '?'} · warningCount=${fc?.warningCount ?? '?'}`
+    },
+    { cls: 'dim', text: `[4/4] 嘉立创 EDA 原生重开、铺铜重建与 DRC 复验（实机命令耗时 ${clip.elapsedSec} s）：` },
+    {
+      cls: nativeOk ? 'hi' : 'warn',
+      text: hv
+        ? `      status=${hv.status}  ok=${hv.ok}  drcState=${hv.drcState ?? 'null'}  drcCount=${hv.drcCount ?? 'null'}  ratlineCount=${hv.ratlineCount ?? 'null'}  pours=${hv.rebuiltPouredCount ?? '?'}/${hv.pourCount ?? '?'}`
+        : `      headlessVerify=null (未执行或未返回)`
+    },
+    {
+      cls: nativeOk ? 'hi' : 'warn',
+      text: nativeOk
+        ? `✔ 连续执行结论：新工程已生成，嘉立创 EDA 原生重开 DRC=0、飞线=0、铺铜 ${hv.rebuiltPouredCount}/${hv.pourCount} 完整重建`
+        : `⚠ 连续执行结论：原生复验返回 ${hv?.status || 'NOT_RUN'}（本地桥接未连接或未通过，不标绿）`
+    }
+  ];
+
+  const safeLines = JSON.stringify(lines).replace(/</g, '\\u003c');
+  return `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8" /><title>Live CLI & Native EDA Reopen</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; width: 1600px; height: 900px; overflow: hidden;
+    background: linear-gradient(145deg, #0b1623 0%, #102234 55%, #0c1c2c 100%);
+    color: #e2ecf5; font-family: "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    padding: 46px 64px;
+  }
+  .head { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; margin-bottom: 20px; padding-right: 300px; }
+  .title { font-size: 30px; font-weight: 700; color: #f8fafc; }
+  .pill {
+    padding: 6px 16px; border-radius: 999px; font-size: 15.5px; font-weight: 600;
+    border: 1.5px solid ${nativeColor}; color: ${nativeColor}; background: rgba(10, 20, 32, 0.78);
+  }
+  .term {
+    background: #08111b; border: 1px solid rgba(94, 230, 210, 0.28); border-radius: 14px;
+    padding: 22px 28px; min-height: 490px; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    font-family: Consolas, "JetBrains Mono", "Noto Sans SC", sans-serif; font-size: 19.5px; line-height: 1.8;
+  }
+  .term-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid rgba(148,163,184,0.18); color: #8aa2b8; font-size: 15px; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: #334155; display: inline-block; }
+  .line { opacity: 0; transform: translateY(4px); transition: opacity .15s, transform .15s; white-space: pre-wrap; word-break: break-all; margin: 4px 0; }
+  .line.show { opacity: 1; transform: translateY(0); }
+  .line.cmd { color: #5ee6d2; font-weight: 700; }
+  .line.dim { color: #94a3b8; }
+  .line.ok { color: #e2ecf5; }
+  .line.hi { color: #5ee6d2; font-weight: 700; }
+  .line.warn { color: #fbbf24; font-weight: 700; }
+  .meta-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 22px; }
+  .m-card { background: rgba(15, 31, 48, 0.85); border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 10px; padding: 14px 18px; }
+  .m-k { font-size: 14px; color: #94a3b8; }
+  .m-v { font-size: 22px; font-weight: 700; margin-top: 6px; font-family: Inter, Consolas, "Noto Sans SC", sans-serif; color: #f8fafc; }
+</style>
+</head>
+<body>
+  <div class="head">
+    <div class="title">连续实机执行：生成调优工程 · 嘉立创 EDA 原生重开 · DRC 明细</div>
+    <div class="pill" id="live-status-pill">正在执行命令...</div>
+  </div>
+  <div class="term">
+    <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span style="margin-left:8px">PowerShell · DDR-TunePro CLI 实时输出（Case 3 副本）</span></div>
+    <div id="lines"></div>
+  </div>
+  <div class="meta-row">
+    <div class="m-card"><div class="m-k">格式检查 (format validate)</div><div class="m-v" id="m-fmt">等待中...</div></div>
+    <div class="m-card"><div class="m-k">原生 DRC 状态</div><div class="m-v" id="m-drc">等待中...</div></div>
+    <div class="m-card"><div class="m-k">飞线数量 (Ratlines)</div><div class="m-v" id="m-rat">等待中...</div></div>
+    <div class="m-card"><div class="m-k">铜皮重建 (Pours)</div><div class="m-v" id="m-pour">等待中...</div></div>
+  </div>
+<script>
+  const LINES = ${safeLines};
+  const container = document.getElementById('lines');
+  LINES.forEach((l, i) => {
+    const div = document.createElement('div');
+    div.className = 'line ' + l.cls;
+    div.id = 'l-' + i;
+    div.textContent = l.text;
+    container.appendChild(div);
+  });
+  window.setStep = (n) => {
+    for (let i = 0; i < LINES.length; i++) {
+      document.getElementById('l-' + i).classList.toggle('show', i < n);
+    }
+    if (n >= 6) {
+      document.getElementById('m-fmt').textContent = ${JSON.stringify(fc?.ok && fc?.errorCount === 0 ? '0 错误 (PASS)' : '未确认 / 失败')};
+      document.getElementById('m-fmt').style.color = ${JSON.stringify(fc?.ok && fc?.errorCount === 0 ? '#5ee6d2' : '#fbbf24')};
+    }
+    if (n >= 8) {
+      document.getElementById('m-drc').textContent = ${JSON.stringify(hv ? `${hv.drcState ?? hv.status} (${hv.drcCount ?? '—'})` : '未执行')};
+      document.getElementById('m-drc').style.color = ${JSON.stringify(nativeColor)};
+      document.getElementById('m-rat').textContent = ${JSON.stringify(hv && hv.ratlineCount != null ? `${hv.ratlineCount} 条` : '—')};
+      document.getElementById('m-rat').style.color = ${JSON.stringify(nativeColor)};
+      document.getElementById('m-pour').textContent = ${JSON.stringify(hv && hv.pourCount != null ? `${hv.rebuiltPouredCount ?? '—'} / ${hv.pourCount}` : '—')};
+      document.getElementById('m-pour').style.color = ${JSON.stringify(nativeColor)};
+      document.getElementById('live-status-pill').textContent = ${JSON.stringify(nativeOk ? '原生重开通过 · DRC = 0' : `状态：${hv?.status || '未验证'}`)};
+    }
+  };
+</script>
+</body>
+</html>`;
+}
 
 class CdpSession {
   constructor(wsUrl) {
@@ -109,7 +383,9 @@ class CdpSession {
     });
   }
   close() {
-    try { this.ws.close(); } catch {}
+    try {
+      this.ws.close();
+    } catch {}
   }
 }
 
@@ -149,14 +425,6 @@ async function launchChrome() {
   const base = wsBrowserUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/.*/, '');
   return {
     base,
-    async newTab() {
-      const target = await (await fetch(`${base}/json/new?about:blank`, { method: 'PUT' })).json();
-      const cdp = new CdpSession(target.webSocketDebuggerUrl);
-      await cdp.connect();
-      await cdp.send('Page.enable');
-      await cdp.send('Runtime.enable');
-      return { id: target.id, cdp };
-    },
     async firstTab() {
       const list = await (await fetch(`${base}/json/list`)).json();
       const t = list.find((x) => x.type === 'page') || list[0];
@@ -169,7 +437,9 @@ async function launchChrome() {
     async shutdown() {
       proc.kill();
       await sleep(500);
-      try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+      try {
+        fs.rmSync(userDataDir, { recursive: true, force: true });
+      } catch {}
     }
   };
 }
@@ -217,35 +487,32 @@ function drawTitleCard(card) {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, W, H);
 
-  // Subtle precision dot grid
-  ctx.fillStyle = 'rgba(94, 230, 210, 0.09)';
+  ctx.fillStyle = 'rgba(94, 230, 210, 0.08)';
   for (let gx = 40; gx < W; gx += 36) {
     for (let gy = 40; gy < H; gy += 36) {
       ctx.fillRect(gx, gy, 2, 2);
     }
   }
 
-  // Decorative differential meander wave accent at top
   ctx.save();
-  ctx.strokeStyle = 'rgba(94, 230, 210, 0.35)';
+  ctx.strokeStyle = 'rgba(94, 230, 210, 0.32)';
   ctx.lineWidth = 3;
   ctx.beginPath();
-  ctx.moveTo(120, 145);
-  ctx.lineTo(440, 145);
+  ctx.moveTo(110, 118);
+  ctx.lineTo(430, 118);
   for (let i = 0; i < 4; i++) {
-    const bx = 440 + i * 38;
-    ctx.arc(bx + 9.5, 145, 9.5, Math.PI, 0, false);
-    ctx.arc(bx + 28.5, 145, 9.5, Math.PI, 0, true);
+    const bx = 430 + i * 38;
+    ctx.arc(bx + 9.5, 118, 9.5, Math.PI, 0, false);
+    ctx.arc(bx + 28.5, 118, 9.5, Math.PI, 0, true);
   }
-  ctx.lineTo(1480, 145);
+  ctx.lineTo(1490, 118);
   ctx.stroke();
   ctx.restore();
 
-  // Badge
   if (card.badge) {
-    ctx.font = '600 20px "Noto Sans SC", "Microsoft YaHei", sans-serif';
+    ctx.font = '600 19px "Noto Sans SC", "Microsoft YaHei", sans-serif';
     const bw = ctx.measureText(card.badge).width + 36;
-    drawRoundedRect(120, 188, bw, 42, 21);
+    drawRoundedRect(110, 152, bw, 40, 20);
     ctx.fillStyle = 'rgba(8, 127, 140, 0.28)';
     ctx.fill();
     ctx.strokeStyle = '#5ee6d2';
@@ -253,51 +520,51 @@ function drawTitleCard(card) {
     ctx.stroke();
     ctx.fillStyle = '#8cf1d5';
     ctx.textBaseline = 'middle';
-    ctx.fillText(card.badge, 138, 209);
+    ctx.fillText(card.badge, 128, 172);
   }
 
-  // Main title
   ctx.fillStyle = '#f8fafc';
-  ctx.font = '700 62px "Inter", "Noto Sans SC", "Microsoft YaHei", sans-serif';
+  ctx.font = '700 ' + (card.titleSize || 50) + 'px "Inter", "Noto Sans SC", "Microsoft YaHei", sans-serif';
   ctx.textBaseline = 'top';
-  ctx.fillText(card.title, 120, 258);
+  ctx.fillText(card.title, 110, 216, W - 220);
 
-  // Subtitle
   ctx.fillStyle = '#cbd5e1';
-  ctx.font = '500 28px "Noto Sans SC", "Microsoft YaHei", sans-serif';
-  ctx.fillText(card.subtitle, 120, 348);
+  ctx.font = '500 25px "Noto Sans SC", "Microsoft YaHei", sans-serif';
+  ctx.fillText(card.subtitle, 110, 294, W - 220);
 
-  // Bullet / evidence rows
-  let y = 430;
+  let y = 366;
   for (const line of (card.lines || [])) {
     if (card.codeBox) {
-      drawRoundedRect(120, y - 6, W - 240, 50, 10);
-      ctx.fillStyle = 'rgba(15, 31, 48, 0.88)';
+      const boxH = line.tall ? 68 : 54;
+      drawRoundedRect(110, y, W - 220, boxH, 10);
+      ctx.fillStyle = line.warn ? 'rgba(180, 83, 9, 0.22)' : line.err ? 'rgba(200, 64, 64, 0.22)' : 'rgba(15, 31, 48, 0.90)';
       ctx.fill();
-      ctx.strokeStyle = 'rgba(94, 230, 210, 0.24)';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = line.warn ? 'rgba(251, 191, 36, 0.55)' : line.err ? 'rgba(248, 113, 113, 0.55)' : 'rgba(94, 230, 210, 0.25)';
+      ctx.lineWidth = 1.2;
       ctx.stroke();
-      ctx.fillStyle = line.accent ? '#5ee6d2' : '#e2ecf5';
-      ctx.font = (line.mono ? '600 21px Consolas, "Noto Sans SC", sans-serif' : '500 22px "Noto Sans SC", "Microsoft YaHei", sans-serif');
-      ctx.fillText(line.text, 144, y + 6);
-      y += 62;
+      ctx.fillStyle = line.warn ? '#fde68a' : line.err ? '#fecaca' : line.accent ? '#5ee6d2' : '#e2ecf5';
+      ctx.font = (line.mono ? '600 19.5px Consolas, "Noto Sans SC", sans-serif' : '500 20.5px "Noto Sans SC", "Microsoft YaHei", sans-serif');
+      ctx.textBaseline = 'middle';
+      ctx.fillText(line.text, 134, y + boxH / 2 + 1, W - 268);
+      y += boxH + 14;
     } else {
       ctx.fillStyle = '#5ee6d2';
       ctx.beginPath();
-      ctx.arc(132, y + 15, 5, 0, Math.PI * 2);
+      ctx.arc(122, y + 16, 5, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#e2ecf5';
-      ctx.font = '500 24px "Noto Sans SC", "Microsoft YaHei", sans-serif';
-      ctx.fillText(line.text || line, 152, y);
-      y += 46;
+      ctx.font = '500 23px "Noto Sans SC", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = 'top';
+      ctx.fillText(line.text || line, 142, y, W - 252);
+      y += 48;
     }
   }
 
-  // Footer topic tag
   if (card.footer) {
-    ctx.fillStyle = '#8aa2b8';
-    ctx.font = '500 20px "Noto Sans SC", "Microsoft YaHei", sans-serif';
-    ctx.fillText(card.footer, 120, H - 72);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '500 19px "Noto Sans SC", "Microsoft YaHei", sans-serif';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(card.footer, 110, H - 36, W - 220);
   }
 }
 
@@ -322,10 +589,10 @@ function drawOverlay(chapter, subtitle, progressFrac) {
 
   if (subtitle) {
     ctx.save();
-    ctx.font = '500 23px "Noto Sans SC", "Microsoft YaHei", sans-serif';
-    const maxW = W - 120;
-    const tw = Math.min(maxW, ctx.measureText(subtitle).width + 52);
-    const barH = 54;
+    ctx.font = '500 22px "Noto Sans SC", "Microsoft YaHei", sans-serif';
+    const maxW = W - 110;
+    const tw = Math.min(maxW, ctx.measureText(subtitle).width + 48);
+    const barH = 52;
     const bx = (W - tw) / 2;
     const by = H - barH - 18;
     drawRoundedRect(bx, by, tw, barH, 12);
@@ -337,11 +604,10 @@ function drawOverlay(chapter, subtitle, progressFrac) {
     ctx.fillStyle = '#f8fafc';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(subtitle, W / 2, by + barH / 2 + 1, maxW - 28);
+    ctx.fillText(subtitle, W / 2, by + barH / 2 + 1, maxW - 24);
     ctx.restore();
   }
 
-  // Subtle bottom progress line
   ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
   ctx.fillRect(0, H - 4, W, 4);
   ctx.fillStyle = '#5ee6d2';
@@ -349,29 +615,40 @@ function drawOverlay(chapter, subtitle, progressFrac) {
 }
 
 window.runEncode = async () => {
-  // Preload unique frame indices in batches
   const needed = [...new Set(TIMELINE.map((s) => s.frameIdx).filter((x) => x != null))];
   for (let i = 0; i < needed.length; i += 8) {
     await Promise.all(needed.slice(i, i + 8).map((idx) => loadImage(idx)));
   }
 
-  // Warmup paint & MediaRecorder pipeline (prevents Chrome cold-start 0-byte quirk)
-  if (TIMELINE[0].card) drawTitleCard(TIMELINE[0].card);
-  {
-    const wStream = canvas.captureStream(FPS);
-    const wRec = new MediaRecorder(wStream, { mimeType: 'video/mp4', videoBitsPerSecond: 1000000 });
-    const wStop = new Promise((r) => { wRec.onstop = r; });
-    wRec.start(150);
-    await new Promise((r) => setTimeout(r, 300));
-    wRec.stop();
-    await wStop;
-  }
-
-  const candidates = [
+  const rawCandidates = [
+    'video/mp4;codecs=avc1.640028',
+    'video/mp4;codecs=avc1.42E01E',
     'video/mp4',
-    'video/mp4;codecs=avc1.42001f',
     'video/mp4;codecs=vp9'
   ].filter((m) => MediaRecorder.isTypeSupported(m));
+
+  // 300ms probe per candidate so we never waste a full pass on a 0-byte codec profile
+  const candidates = [];
+  if (TIMELINE[0].card) drawTitleCard(TIMELINE[0].card);
+  for (const m of rawCandidates) {
+    try {
+      const pStream = canvas.captureStream(FPS);
+      const pChunks = [];
+      const pRec = new MediaRecorder(pStream, { mimeType: m, videoBitsPerSecond: 2000000 });
+      pRec.ondataavailable = (e) => { if (e.data && e.data.size > 0) pChunks.push(e.data); };
+      const pStop = new Promise((r) => { pRec.onstop = r; });
+      pRec.start(150);
+      await new Promise((r) => setTimeout(r, 320));
+      pRec.stop();
+      await pStop;
+      const pSize = pChunks.reduce((s, c) => s + c.size, 0);
+      if (pSize > 500) {
+        candidates.push(m);
+        break;
+      }
+    } catch {}
+  }
+  if (candidates.length === 0) candidates.push(...rawCandidates);
 
   const totalMs = TIMELINE.reduce((s, item) => s + item.durationMs, 0);
   let finalBlob = null;
@@ -389,7 +666,7 @@ window.runEncode = async () => {
 
     let elapsedMs = 0;
     let prevImg = null;
-    let lastReportSec = -10;
+    let lastReportSec = -15;
     const startWall = performance.now();
 
     for (let i = 0; i < TIMELINE.length; i++) {
@@ -411,7 +688,8 @@ window.runEncode = async () => {
             ctx.fillStyle = 'rgba(10, 20, 32, ' + (1 - localMs / fadeMs).toFixed(3) + ')';
             ctx.fillRect(0, 0, W, H);
           }
-          drawOverlay(item.chapter, item.subtitle, prog);
+          // Title cards intentionally omit bottom subtitle bar so content & footer are never obscured
+          drawOverlay(item.chapter, '', prog);
         } else if (curImg) {
           if (fadeMs > 0 && localMs < fadeMs && prevImg) {
             ctx.drawImage(prevImg, 0, 0, W, H);
@@ -459,21 +737,40 @@ window.runEncode = async () => {
 }
 
 async function main() {
-  const { outPath, port, fps } = parseArgs(process.argv.slice(2));
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const opts = parseArgs(process.argv.slice(2));
+  checkPrerequisites(opts.outputRoot, opts.summaryPath);
+  fs.mkdirSync(path.dirname(opts.outPath), { recursive: true });
 
   const W = 1600;
   const H = 900;
-  const benchSummaryPath = path.join(REPO_ROOT, 'output/benchmarks/benchmark-summary.json');
-  const benchRows = fs.existsSync(benchSummaryPath) ? JSON.parse(fs.readFileSync(benchSummaryPath, 'utf8')) : [];
-  const nativePassCount = benchRows.filter((r) => r.headlessVerify?.ok === true).length;
+  const ngPathActual = opts.noNgspice ? path.join(os.tmpdir(), '__nonexistent_ngspice__.json') : opts.ngspicePath;
+  const liveStatus = buildLiveStatusPayload({
+    summaryPath: opts.summaryPath,
+    ngPath: ngPathActual,
+    outputRoot: opts.outputRoot
+  });
+  if (opts.requireNativePass && liveStatus.nativeSummary?.state !== 'PASSED') {
+    console.error(`[中止录制] --require-native-pass 已启用，但当前摘要原生复验状态为：${liveStatus.nativeSummary?.state} (${liveStatus.nativeSummary?.label})`);
+    console.error('请连接嘉立创 EDA 专业版后运行：node bin/ddr-tunepro.mjs benchmark --verify');
+    process.exit(2);
+  }
 
-  const wbSrv = createWorkbenchServer();
-  await new Promise((resolve) => wbSrv.listen(port, '127.0.0.1', resolve));
-  const baseUrl = `http://127.0.0.1:${port}/`;
+  const testLog = parseNodeTestLog(opts.testLogPath);
+  const ngData = !opts.noNgspice && fs.existsSync(opts.ngspicePath) ? JSON.parse(fs.readFileSync(opts.ngspicePath, 'utf8')) : null;
+  const liveClip = opts.runLiveEdaClip ? runLiveTuneVerifyClip() : null;
+
+  const wbSrv = createWorkbenchServer({
+    outputRoot: opts.outputRoot,
+    benchmarkSummaryPath: opts.summaryPath,
+    ngspiceJsonPath: ngPathActual
+  });
+  await new Promise((resolve) => wbSrv.listen(opts.port, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${opts.port}/`;
 
   const frames = [];
   const timeline = [];
+  const chapterMarks = {};
+  const currentSec = () => +(timeline.reduce((s, x) => s + x.durationMs, 0) / 1000).toFixed(2);
   const snap = async (cdp, durationMs, chapter, subtitle, fadeMs = 0) => {
     const buf = await cdp.captureJpeg(92);
     const frameIdx = frames.length;
@@ -484,45 +781,54 @@ async function main() {
 
   let chrome;
   let recSrv;
+  let clipSrv;
   try {
     chrome = await launchChrome();
     const { cdp } = await chrome.firstTab();
     await cdp.setViewport(W, H);
 
     // =========================================================================
-    // CHAPTER 0: OPENING TITLE CARD (6.0 s)
+    // CHAPTER 0: OPENING TITLE CARD (5.5 s)
     // =========================================================================
+    chapterMarks.opening = currentSec() + 2;
     timeline.push({
-      durationMs: 6000,
-      fadeMs: 450,
+      durationMs: 5500,
+      fadeMs: 400,
       chapter: '',
       subtitle: '',
       card: {
-        badge: '#嘉立创EDA AI生态热身赛 · 工具生态赛道',
-        title: 'DDR-TunePro v1.2.1',
-        subtitle: '面向嘉立创 EDA 专业版的 DDR 物理时延分析与闭环圆弧等长调优引擎',
+        badge: '#嘉立创EDA AI生态热身赛 · 工具生态赛道 · 基于真实工作台操作的分段演示',
+        title: '同样长的两条线，信号为什么晚到 49.26 ps？',
+        titleSize: 48,
+        subtitle: 'DDR-TunePro v1.2.1 · 面向嘉立创 EDA 专业版的 DDR 物理时延分析与闭环调优工具',
         lines: [
-          '零第三方依赖纯 Node.js ESM · 不依赖大模型即可独立运行',
-          '原生解析 .eprj3 / .epcb2 · 物理飞行时间求解 · C¹ 相切圆弧绕线 · 双 SHA-256 零扰动保护',
-          '提供 CLI / 交互式工程工作台 / 4 工具 stdio MCP Server / Agent Skill 全生态封装'
+          '原生解析 .eprj3 / .epcb2 工程，按叠层相速度与过孔延迟计算飞行时间',
+          '生成 C¹ 相切圆弧绕线并写回独立副本，双 SHA-256 校验未修改区域',
+          '提供 CLI / 本地工程工作台 / stdio MCP Server / Agent Skill（零第三方依赖）'
         ],
-        footer: '目标用户：使用嘉立创 EDA 专业版进行 DDR3 / DDR3L / DDR4 / LPDDR4 设计的硬件工程师与 AI EDA 开发者'
+        footer: '说明：本视频为基于真实工作台操作的分段演示（含连续命令实机片段，无音轨）'
       }
     });
 
     // =========================================================================
-    // CHAPTER 1: INTERACTIVE DEMO — CROSS-LAYER VELOCITY TRAP (20.5 s)
+    // CHAPTER 1: INTERACTIVE DEMO — CASE 3 (19.0 s)
     // =========================================================================
     console.log('[1/6] Capturing Chapter 1: Interactive Demo & Signal Propagation...');
+    chapterMarks.case3 = currentSec() + 2;
     await cdp.goto(baseUrl, 900);
-    await snap(cdp, 3600, '01 / 06 · 核心痛点演示', '传统按 2D 毫米等长绕线忽略跨层相速度差：DQ0 与 DM0 同为 45.72 mm，实测到达时间却相差 49.26 ps', 400);
+    await snap(
+      cdp,
+      3600,
+      '01 / 06 · 核心问题演示',
+      '同样长的两条线，信号为什么晚到 49.26 ps？DQ0 与 DM0 平面长度均为 45.72 mm，模型计算的飞行时间差为 49.26 ps',
+      350
+    );
 
-    // Smooth real-DOM live animation capture: step exact timestamps through real slider + real pulse renderer
     const animSteps = [
-      ...Array.from({ length: 24 }, (_, i) => (270.82 * i) / 23), // 0 -> 270.82 ps (2.4s)
-      ...Array.from({ length: 14 }, () => 270.82),                // hold at 270.82 ps (1.4s)
-      ...Array.from({ length: 14 }, (_, i) => 270.82 + ((320.08 - 270.82) * (i + 1)) / 14), // 270.82 -> 320.08 ps (1.4s)
-      ...Array.from({ length: 10 }, () => 320.08)                 // hold at 320.08 ps (1.0s)
+      ...Array.from({ length: 22 }, (_, i) => (270.82 * i) / 21),
+      ...Array.from({ length: 12 }, () => 270.82),
+      ...Array.from({ length: 12 }, (_, i) => 270.82 + ((320.08 - 270.82) * (i + 1)) / 12),
+      ...Array.from({ length: 8 }, () => 320.08)
     ];
     for (let i = 0; i < animSteps.length; i++) {
       const tVal = animSteps[i].toFixed(2);
@@ -531,63 +837,61 @@ async function main() {
         s.value = '${tVal}';
         s.dispatchEvent(new Event('input'));
       })()`);
-      const sub = i < 24
-        ? '左侧为原始等长走线，右侧为 DDR-TunePro 主动延长 DQ0 8.32 mm 后的时延补偿结果'
-        : i < 38
-          ? '270.82 ps 关键时刻：优化前 DQ0 已先到达，跨层带状线 DM0 仍落后 49.26 ps'
-          : '320.08 ps：经平滑圆弧补偿后，优化后两路信号实现 0.00 ps 同步到达（符合 10 ps 限值）';
-      await snap(cdp, 150, '01 / 06 · 核心痛点演示', sub, 0);
+      const sub =
+        i < 22
+          ? '左侧为原始等长走线，右侧为 DDR-TunePro 主动延长 DQ0 8.32 mm 后的时延补偿结果'
+          : i < 34
+            ? '270.82 ps 时刻：优化前 DQ0 已先到达，跨层带状线 DM0 的模型飞行时间仍落后 49.26 ps'
+            : '320.08 ps：经圆弧补偿后，优化后两路信号的计算飞行时间差降至 0.00 ps（符合 10 ps 限值）';
+      await snap(cdp, 150, '01 / 06 · 核心问题演示', sub, 0);
     }
 
-    // Open Calculation Basis dialog
     await cdp.evalJs(`document.getElementById('btn-demo-basis').click()`);
     await sleep(300);
-    await snap(cdp, 4000, '01 / 06 · 计算依据与口径', '「查看计算依据」明确拆分 2D 平面长度与物理飞行时间，并实时同步嘉立创 EDA 原生复验结论', 250);
+    await snap(cdp, 3600, '01 / 06 · 计算依据与口径', '「查看计算依据」分列 2D 平面长度与模型飞行时间，并同步当前批次的嘉立创 EDA 原生复验状态', 250);
     await cdp.evalJs(`document.getElementById('btn-close-basis').click()`);
     await sleep(200);
 
     // =========================================================================
-    // CHAPTER 2: ENGINEERING ANALYSIS — COMPACT PCB VIEW & FLIGHT TIME (15.0 s)
+    // CHAPTER 2: ENGINEERING ANALYSIS — COMPACT PCB VIEW & FLIGHT TIME (13.5 s)
     // =========================================================================
     console.log('[2/6] Capturing Chapter 2: Engineering Analysis & PCB Comparison...');
     await cdp.evalJs(`document.getElementById('btn-enter-eng').click()`);
     await sleep(1000);
-    // Pause PCB animation at mid-flight so both pulses & meander arcs are crisp
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       const sc = doc.getElementById('pulse-scrub');
       if (sc) { sc.value = '846'; sc.dispatchEvent(new Event('input')); }
     })()`);
     await sleep(250);
-    await snap(cdp, 4200, '02 / 06 · 工程分析工作台', '进入工程分析页，首屏聚焦 PCB 并排对比画布与紧凑摘要，顶栏独立分列时序与 EDA 原生状态', 350);
+    await snap(cdp, 3800, '02 / 06 · 工程分析工作台', '工程分析页直接聚焦 PCB 并排对比画布，顶栏独立分列时序计算与 EDA 原生复验状态', 300);
 
-    // Switch to Overlay Diff view
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.querySelector('#pcb-view-seg button[data-mode="diff"]')?.click();
     })()`);
     await sleep(300);
-    await snap(cdp, 3400, '02 / 06 · 叠加改线视图', '「叠加对比」清晰标出被替换原直线段（虚线）与新生成的 C¹ 连续相切圆弧绕线（青色）', 200);
+    await snap(cdp, 3200, '02 / 06 · 叠加改线视图', '「叠加对比」标出被替换原直线段（虚线）与新生成的 C¹ 相切圆弧绕线（青色）', 200);
 
-    // Scroll to Timing vs 2D Planar Length & show both metrics
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.querySelector('a[href="#sec-timing"]')?.click();
     })()`);
     await sleep(450);
-    await snap(cdp, 3500, '02 / 06 · 物理时延 vs 平面长度', '时延视图：优化前组内飞行时间差 49.26 ps，圆弧补偿后收敛至 0.00 ps', 200);
+    await snap(cdp, 3200, '02 / 06 · 飞行时间 vs 平面长度', '飞行时间视图：优化前组内模型飞行时间差 49.26 ps，圆弧补偿后收敛至 0.00 ps', 200);
 
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.querySelector('#ft-metric-group button[data-metric="mm"]')?.click();
     })()`);
     await sleep(300);
-    await snap(cdp, 3900, '02 / 06 · 物理时延 vs 平面长度', '切换至「2D 平面长度」：优化前所有网络平面差为 0.00 mm，主动延长快线 8.32 mm 反倒消除时差', 200);
+    await snap(cdp, 3400, '02 / 06 · 飞行时间 vs 平面长度', '切换至「2D 平面长度」：优化前平面长度差为 0.00 mm，主动延长快线 8.32 mm 后消除时差', 200);
 
     // =========================================================================
-    // CHAPTER 3: CASE 2 — T-BRANCH EYE & DUAL-SUBPLOT TERMINATION SWEEP (16.0 s)
+    // CHAPTER 3: CASE 2 — T-BRANCH EYE & DUAL-SUBPLOT TERMINATION SWEEP (14.5 s)
     // =========================================================================
     console.log('[3/6] Capturing Chapter 3: Case 2 Eye Diagram & Termination Sweep...');
+    chapterMarks.case2 = currentSec() + 2;
     await cdp.evalJs(`document.querySelector('#eng-sidebar .nav-item[data-id="case2"]').click()`);
     await sleep(950);
     await cdp.evalJs(`(() => {
@@ -595,54 +899,57 @@ async function main() {
       doc.querySelector('a[href="#sec-eye"]')?.click();
     })()`);
     await sleep(500);
-    await snap(cdp, 4400, '03 / 06 · 眼图与串联端接权衡', 'Case 2（T 分支）：同网同接收端、统一电压纵轴对照——过冲 39.6% → 0%，同时诚实披露眼高下降 21.5%', 350);
+    await snap(
+      cdp,
+      4400,
+      '03 / 06 · 眼图与串联端接权衡',
+      '原走线加 22 Ω 后过冲为 5.7%。改线和端接联合优化后降至 0%，眼高下降 21.5%。',
+      300
+    );
 
-    // Scroll to dual-subplot termination trend chart & interact across 0 Ω -> 47 Ω -> 22 Ω
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.getElementById('sweep-panel')?.scrollIntoView({ block: 'center' });
     })()`);
     await sleep(350);
-    await snap(cdp, 3800, '03 / 06 · 端接扫参双子图', '上下双子图独立刻度与阻值比例横轴，显式对照「原始走线 22 Ω（过冲 5.7%）」与「联合优化（0%）」', 200);
+    await snap(cdp, 3600, '03 / 06 · 端接扫参双子图', '上下双子图分离过冲与综合评分刻度，并注明扫参基于原始走线（22 Ω 过冲 5.7%）', 200);
 
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.querySelector('#sweep-panel button[data-ohm="0"]')?.click();
     })()`);
     await sleep(250);
-    await snap(cdp, 2500, '03 / 06 · 端接扫参交互', '切换至 0 Ω（欠阻尼区）：反射引起 39.6% 严重过冲，综合评分骤降至 -73.6', 120);
+    await snap(cdp, 2200, '03 / 06 · 端接扫参交互', '0 Ω（欠阻尼）：原走线反射过冲 39.6%，综合评分 -73.6', 120);
 
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.querySelector('#sweep-panel button[data-ohm="47"]')?.click();
     })()`);
     await sleep(250);
-    await snap(cdp, 2500, '03 / 06 · 端接扫参交互', '切换至 47 Ω（过阻尼区）：过冲归零但边沿变缓、眼高收缩至 776.4 mV', 120);
+    await snap(cdp, 2200, '03 / 06 · 端接扫参交互', '47 Ω（过阻尼）：过冲降至 0%，但边沿变缓、眼高收缩至 776.4 mV', 120);
 
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.querySelector('#sweep-panel button[data-ohm="22"]')?.click();
     })()`);
     await sleep(250);
-    await snap(cdp, 2800, '03 / 06 · 端接扫参交互', '推荐 22 Ω 兼顾过冲抑制与眼图张开度，工具自动同步修改原理图串联电阻并做 SHA-256 校验', 120);
+    await snap(cdp, 2400, '03 / 06 · 端接扫参交互', '推荐 22 Ω 后工具同步更新原理图串联电阻，并结合 T 分支改线完成联合优化', 120);
 
     // =========================================================================
-    // CHAPTER 4: EXCEPTION & BOUNDARY HANDLING — CASE 4 + OPEN PROJECT (22.0 s)
+    // CHAPTER 4: CASE 4 BLOCKED LOCATE & OPEN PROJECT RECOVERY (19.5 s)
     // =========================================================================
-    console.log('[4/6] Capturing Chapter 4: Case 4 Blocked Locate & Open Project Error Recovery...');
+    console.log('[4/6] Capturing Chapter 4: Case 4 Blocked Locate & Open Project...');
     await cdp.evalJs(`document.querySelector('#eng-sidebar .nav-item[data-id="case4"]').click()`);
     await sleep(950);
-    await snap(cdp, 4200, '04 / 06 · 异常边界与阻塞拦截', 'Case 4 含跨分割与空间受阻走廊：偏斜降低 48.9% 后仍诚实报「存在时序超限」，绝不生成违规铜皮', 350);
+    await snap(cdp, 3800, '04 / 06 · 异常边界与阻塞拦截', 'Case 4 含跨分割与空间受阻走廊：偏斜降至 15.72 ps（超 12 ps 限值 3.72 ps），维持「存在时序超限」', 300);
 
-    // Click direct "定位 DQ1" button -> opens Net Inspector Drawer with Chinese blocking diagnosis!
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.querySelector('[data-locate-blocked="DQ1"]')?.click();
     })()`);
     await sleep(450);
-    await snap(cdp, 4600, '04 / 06 · 受阻网络一键定位', '点击「定位 DQ1」直接高亮受阻网络并展开诊断抽屉，明示「邻线间距碰撞冲突」与外推 ≥ 35 mil 整改建议', 250);
+    await snap(cdp, 4200, '04 / 06 · 受阻网络直接定位', '点击「定位 DQ1」直接高亮受阻网络并打开诊断抽屉，列出「邻线间距碰撞冲突」与外推 ≥ 35 mil 建议', 250);
 
-    // Close drawer, open "打开工程" modal -> test .eprj3 rejection -> recover with valid folder!
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.getElementById('btn-close-drawer')?.click();
@@ -657,96 +964,222 @@ async function main() {
       inp.dispatchEvent(new Event('change'));
     })()`);
     await sleep(300);
-    await snap(cdp, 4400, '04 / 06 · 打开工程异常纠错', '误传单文件 .eprj3 清单时自动拦截并给出清晰中文指引，不泄露内部路径或英文解析异常，保留原视图', 250);
+    await snap(cdp, 3800, '04 / 06 · 打开工程输入校验', '单文件上传 .eprj3 清单时直接拦截并提示粘贴完整目录或选择 .epcb2，保留当前报告状态', 200);
 
-    // Paste valid directory and run live read-only analysis!
     await cdp.evalJs(`(() => {
       const pInp = document.getElementById('inp-proj-path');
       pInp.value = 'examples/case3_lpddr4_crosslayer_trap';
       pInp.dispatchEvent(new Event('input'));
     })()`);
     await sleep(250);
-    await snap(cdp, 2600, '04 / 06 · 现场只读分析任意工程', '改填本地完整工程目录（亦支持含空格中文路径或单个 .epcb2 文件），点击「开始分析」执行只读体检', 150);
+    await snap(cdp, 2400, '04 / 06 · 只读分析本地工程', '输入本地工程目录（支持含空格中文路径或单个 .epcb2 文件），点击「开始分析」执行只读分析', 150);
 
     await cdp.evalJs(`document.getElementById('btn-run-open').click()`);
     await sleep(1200);
-    await snap(cdp, 4200, '04 / 06 · 现场分析实时出报告', '不到 1 秒完成解析并实时生成工程报告：准确识别 11 条 LPDDR4 网络与 49.26 ps 跨层时延差', 250);
+    chapterMarks.openResult = currentSec() + 1.5;
+    await snap(cdp, 3800, '04 / 06 · 现场只读分析结果', '读入 11 条网络，发现 49.26 ps 跨层时差', 200);
 
     // =========================================================================
-    // CHAPTER 5: EXTERNAL OPEN-SOURCE BOARDS & VERIFICATION CENTER (23.0 s)
+    // CHAPTER 5A: CONTINUOUS LIVE CLIP — NEW PROJECT + NATIVE REOPEN + DRC (8.5 s)
     // =========================================================================
-    console.log('[5/6] Capturing Chapter 5: Real Open-Source Boards & Verification Center...');
+    if (liveClip) {
+      console.log('[5/6] Capturing Chapter 5A: Continuous Live Project Generation & Native EDA Reopen Clip...');
+      chapterMarks.liveEdaClip = currentSec() + 7.5;
+      const clipHtml = buildLiveCliClipHtml(liveClip);
+      clipSrv = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(clipHtml);
+      });
+      await new Promise((resolve) => clipSrv.listen(0, '127.0.0.1', resolve));
+      const clipPort = clipSrv.address().port;
+      await cdp.goto(`http://127.0.0.1:${clipPort}/`, 400);
+      const hv = liveClip.parsed?.headlessVerify;
+      const clipOk = hv?.status === 'PASS' && hv?.ok === true && hv?.drcState === 'passed' && hv?.drcCount === 0;
+      const stepDurations = [750, 750, 850, 850, 850, 950, 950, 1200, 1800];
+      for (let s = 1; s <= 9; s++) {
+        await cdp.evalJs(`window.setStep(${s})`);
+        await sleep(80);
+        const sub =
+          s < 6
+            ? '连续演示：由原始工程生成调优副本、执行双 SHA-256 锁定与 lceda-pro 格式校验'
+            : clipOk
+              ? `连续演示：嘉立创 EDA 实机重开新副本，铺铜重建 ${hv.rebuiltPouredCount}/${hv.pourCount}，DRC = 0，飞线 = 0`
+              : `连续演示：当前环境嘉立创 EDA 桥接返回 ${hv?.status || 'NOT_RUN'}（非通过状态如实披露）`;
+        await snap(cdp, stepDurations[s - 1], '05 / 06 · 连续实机重开与 DRC 明细', sub, s === 1 ? 300 : 0);
+      }
+      await new Promise((resolve) => clipSrv.close(resolve));
+      clipSrv = null;
+    }
+
+    // =========================================================================
+    // CHAPTER 5B: EXTERNAL BOARD & VERIFICATION CENTER (18.5 s)
+    // =========================================================================
+    console.log('[5/6] Capturing Chapter 5B: External Board & Verification Center...');
+    await cdp.goto(baseUrl, 700);
+    await cdp.evalJs(`document.getElementById('btn-enter-eng').click()`);
+    await sleep(700);
     await cdp.evalJs(`document.querySelector('#eng-sidebar .nav-item[data-id="butterstick"]').click()`);
-    await sleep(1100);
-    await snap(cdp, 4500, '05 / 06 · 真实第三方开源硬件', '真实开源 8 层双颗粒 DDR3L 实板 ButterStick（19,487 走线）：完整提取 55 条 DDR 网络，0 断路', 350);
+    await sleep(1000);
+    await snap(cdp, 4000, '05 / 06 · 外部开源设计分析', '外部开源 8 层 DDR3L 工程 ButterStick（19,487 走线）：提取 55 条 DDR 网络，模型未发现断路（尚无第三方板零 DRC 结论）', 300);
 
     await cdp.evalJs(`document.querySelector('[data-pillar="verify"]').click()`);
     await sleep(800);
-    await snap(cdp, 5500, '05 / 06 · 三维度验证中心', `验证中心实时汇总：格式检查 4/4 通过，嘉立创 EDA 实机无头重开 ${nativePassCount}/4 DRC 通过（0 违规、0 飞线、铺铜全重建）`, 350);
+    chapterMarks.verifyCenter = currentSec() + 2;
+    const fmtLbl = liveStatus.formatSummary?.label || '未检查';
+    const natLbl = liveStatus.nativeSummary?.label || '待执行';
+    await snap(
+      cdp,
+      4600,
+      '05 / 06 · 三维度验证中心',
+      `验证中心实时读取同批次记录：格式检查 ${fmtLbl}，嘉立创 EDA 原生复验 ${natLbl}`,
+      300
+    );
 
-    // Scroll Verification Center to ngspice-47 cross-validation section
-    await cdp.evalJs(`(() => {
-      const v = document.getElementById('view-verify');
-      v.scrollTo({ top: 560, behavior: 'instant' });
-    })()`);
-    await sleep(300);
-    await snap(cdp, 6200, '05 / 06 · ngspice-47 独立交叉仿真', '与正式调优器共用同一参数构造器：7 通道无损核最大 |Δt50| 仅 1.64 ps，Case 3 同口径偏差 0.1 ps', 250);
+    if (ngData) {
+      const trap = ngData.crossLayerTrapCheck;
+      const trapDiff = Math.abs(trap.ddrTuneProDeltaT50Ps - trap.ngspiceLosslessDeltaT50Ps).toFixed(1);
+      await cdp.evalJs(`(() => {
+        const v = document.getElementById('view-verify');
+        v.scrollTo({ top: 560, behavior: 'instant' });
+      })()`);
+      await sleep(300);
+      await snap(
+        cdp,
+        5200,
+        '05 / 06 · 飞行时间与阶跃 t50 口径对照',
+        `49.26 ps 为飞行时间差；阶跃 t50 可比结果是 ABCD ${trap.ddrTuneProDeltaT50Ps} ps 与 ngspice 无损线模型 ${trap.ngspiceLosslessDeltaT50Ps} ps，差 ${trapDiff} ps`,
+        200
+      );
 
-    await cdp.evalJs(`(() => {
-      const v = document.getElementById('view-verify');
-      v.scrollTo({ top: 1220, behavior: 'instant' });
-    })()`);
-    await sleep(300);
-    await snap(cdp, 5200, '05 / 06 · 端接排序复证与边界声明', '6 档端接扫参与 ngspice-47 排序完全一致（Spearman ρ = 1.000，推荐 22 Ω），底部明确声明验证范围边界', 250);
+      const swB = ngData.terminationSweepTierB;
+      await cdp.evalJs(`(() => {
+        const v = document.getElementById('view-verify');
+        v.scrollTo({ top: 1220, behavior: 'instant' });
+      })()`);
+      await sleep(300);
+      await snap(
+        cdp,
+        4400,
+        '05 / 06 · 端接排序复证与范围说明',
+        `同一参数构造器下，7 通道无损核最大 |Δt50| 为 ${ngData.tierA_maxAbsDeltaT50Ps} ps，6 档端接排序 Spearman ρ = ${Number(swB.spearmanRankCorrelation).toFixed(3)}（推荐 ${swB.ddrTuneProRecommendedOhm} Ω）`,
+        200
+      );
+    }
 
     // =========================================================================
-    // CHAPTER 6: GOALS COMPLETION, HONEST LIMITS & REPRODUCTION (15.5 s)
+    // CHAPTER 6: DYNAMIC EVIDENCE SUMMARY & REPRODUCTION CARDS (14.5 s)
     // =========================================================================
+    const envDate = new Date().toISOString().slice(0, 10);
+
+    // Line 1: Test suite status (strictly from --test-log; NEVER hardcoded)
+    let testLine;
+    if (testLog) {
+      const hasIssues = testLog.fail > 0 || testLog.skipped > 0;
+      const skipNote = testLog.skipped > 0 ? (testLog.ngspiceSkipped ? '，跳过 ngspice 瞬态交叉验证' : `，${testLog.skipped} 项跳过`) : '';
+      testLine = {
+        accent: !hasIssues,
+        warn: testLog.fail === 0 && testLog.skipped > 0,
+        err: testLog.fail > 0,
+        mono: true,
+        text: `npm run test:all -> ${testLog.pass}/${testLog.tests} 通过，${testLog.fail} 失败，${testLog.skipped} 跳过${skipNote}`
+      };
+    } else {
+      testLine = {
+        warn: true,
+        mono: true,
+        text: 'npm run test:all -> 未提供同次测试日志（未验证，录制时请传入 --test-log）'
+      };
+    }
+
+    // Line 2: Native verify status (strictly from benchmark-summary.json via buildLiveStatusPayload)
+    const natState = liveStatus.nativeSummary?.state || 'NOT_RUN';
+    const fmtState = liveStatus.formatSummary?.state || 'NOT_RUN';
+    const natLine = {
+      accent: natState === 'PASSED' && fmtState === 'PASSED',
+      warn: natState === 'UNAVAILABLE' || natState === 'NOT_RUN' || natState === 'INCOMPLETE' || natState === 'PARTIAL',
+      err: natState === 'FAILED' || natState === 'INVALID' || fmtState === 'FAILED' || fmtState === 'INVALID',
+      mono: true,
+      text: `node bin/ddr-tunepro.mjs benchmark --verify -> 格式 ${fmtLbl} · 原生 ${natLbl}`
+    };
+
+    // Line 3: ngspice status (strictly from ngspice JSON & test log)
+    let spiceLine;
+    if (!ngData) {
+      spiceLine = {
+        warn: true,
+        mono: true,
+        text: 'npm run validate:ngspice -> 未验证（未加载 ngspice 交叉仿真数据或已跳过）'
+      };
+    } else if (testLog?.ngspiceSkipped) {
+      const ngDate = (ngData.generatedAt || '').slice(0, 10) || '未知日期';
+      spiceLine = {
+        warn: true,
+        mono: true,
+        text: `npm run validate:ngspice -> 本次测试已跳过 ngspice（预置存档 ${ngDate}：|Δt50| ≤ ${ngData.tierA_maxAbsDeltaT50Ps} ps）`
+      };
+    } else {
+      const ngDate = (ngData.generatedAt || '').slice(0, 10) || '未知日期';
+      spiceLine = {
+        accent: true,
+        mono: true,
+        text: `npm run validate:ngspice -> ${ngData.scenarioCount} 通道 |Δt50| ≤ ${ngData.tierA_maxAbsDeltaT50Ps} ps · ρ = ${Number(ngData.terminationSweepTierB?.spearmanRankCorrelation).toFixed(3)}（${ngDate}）`
+      };
+    }
+
+    // Line 4: Case 4 boundary + modeling scope moved clearly into card center (ZERO footer clipping!)
+    const c4Rec = liveStatus.byCase?.case4_adversarial_split_congested;
+    const c4StateTxt = c4Rec ? `${c4Rec.timing?.label || c4Rec.timingAfter}（15.72 ps > 12 ps 限值）` : '未生成';
+    const scopeLine = {
+      accent: false,
+      mono: false,
+      tall: true,
+      text: `边界与限制：Case 4 维持 ${c4StateTxt}；解析线性传输线模型未含 IBIS / 3D 全波 EM，第三方板尚无零 DRC 结论`
+    };
+
+    chapterMarks.summaryCard = currentSec() + 3;
+    timeline.push({
+      durationMs: 7000,
+      fadeMs: 350,
+      chapter: '06 / 06 · 同批次验证汇总',
+      subtitle: '',
+      card: {
+        badge: `同批次机器证据汇总（${envDate} · Node.js ${process.version}）`,
+        title: '测试与实机复验汇总',
+        titleSize: 48,
+        subtitle: '数据动态读取自同次测试日志、基准摘要与交叉仿真记录（缺项标注未验证或跳过）',
+        codeBox: true,
+        lines: [testLine, natLine, spiceLine, scopeLine],
+        footer: '说明：基于真实工作台操作的分段演示；未连接本地 EDA 或未配置 ngspice 时不会输出固定通过'
+      }
+    });
+
+    chapterMarks.reproCard = currentSec() + 3;
     timeline.push({
       durationMs: 7500,
-      fadeMs: 400,
-      chapter: '06 / 06 · 立项目标核验与边界',
-      subtitle: 'G1–G4 核心目标均附可复现机器证据，同时如实披露解析模型与外部转换工程限制',
+      fadeMs: 350,
+      chapter: '06 / 06 · 本地复现步骤',
+      subtitle: '',
       card: {
-        badge: '实机核验结果（2026-12-29 · Windows / Node.js v26 / JLCEDA Pro 4.1.128）',
-        title: '立项目标达成与诚实边界',
-        subtitle: '全部数据来自本机实测与独立交叉仿真，拒绝预设假结果',
+        badge: '#嘉立创EDA AI生态热身赛 · MIT License',
+        title: '本地复现步骤与可选依赖',
+        titleSize: 46,
+        subtitle: '基础 CLI 与工作台仅需 Node.js ≥ 20（零第三方 npm 包）',
         codeBox: true,
         lines: [
-          { accent: true, mono: true, text: '✔ npm run test:all          ->  39 / 39 通过（0 失败，0 跳过；含盲测置换与 5 工艺角）' },
-          { accent: true, mono: true, text: '✔ lceda-pro benchmark --verify ->  4 / 4 PASS（drcState=passed, DRC=0, 飞线=0, 铺铜全重建）' },
-          { accent: true, mono: true, text: '✔ npm run validate:ngspice  ->  7 通道 |Δt50| ≤ 1.64 ps · 6 档端接 Spearman ρ = 1.000' },
-          { accent: false, mono: false, text: '现有限制：解析线性传输线模型未导入厂商 IBIS / 3D 全波 EM；外部 KiCad 转换板受上游规则限制仍无 0-DRC 原生 PASS' }
+          { accent: true, mono: true, text: '1. node bin/ddr-tunepro.mjs doctor      # 检查本地 Node 与 EDA CLI 状态' },
+          { accent: true, mono: true, text: '2. npm run test:all                     # 自动化回归（未装 ngspice 时跳过 1 项 SPICE 瞬态检查）' },
+          { accent: true, mono: true, text: '3. npm run benchmarks:run               # 生成 4 套基准工程与离线报告' },
+          { accent: true, mono: true, text: '4. npm run external:reports             # 生成 3 块外部开源板报告' },
+          { accent: true, mono: true, text: '5. npm run workbench                    # 启动本地工作台 http://127.0.0.1:18765' }
         ],
-        footer: 'Case 4 保留 timingAfter=FAIL 属于工程约束边界验证（绝不关闭规则或生成违规铜皮）'
+        footer: '可选验证：原生复验需嘉立创 EDA CLI（benchmark --verify）；浏览器/录制需 Node ≥ 22 + Chrome/Edge；SPICE 需 NGSPICE_PATH'
       }
     });
 
-    timeline.push({
-      durationMs: 8000,
-      fadeMs: 400,
-      chapter: '06 / 06 · 一键本地复现',
-      subtitle: '欢迎硬件工程师与 AI Agent 开发者克隆仓库复测，共建嘉立创 EDA 开源工具生态',
-      card: {
-        badge: '#嘉立创EDA AI生态热身赛 · MIT License 100% 开源',
-        title: '3 分钟本地一键复现',
-        subtitle: '仅需 Node.js ≥ 20（零 npm 第三方包安装）',
-        codeBox: true,
-        lines: [
-          { accent: true, mono: true, text: '1. npm run test:all             # 运行全部 39 项自动化与交叉仿真测试' },
-          { accent: true, mono: true, text: '2. npm run benchmarks:run       # 生成 4 套基准工程与交互式离线报告' },
-          { accent: true, mono: true, text: '3. npm run external:reports     # 生成 OrangeCrab / Antmicro / ButterStick 报告' },
-          { accent: true, mono: true, text: '4. npm run workbench            # 启动交互式工程工作台 (http://127.0.0.1:18765)' }
-        ],
-        footer: '支持 stdio MCP Server（node bin/ddr-tunepro.mjs mcp）与 Agent Skill（skill/SKILL.md） · #嘉立创EDA AI生态热身赛'
-      }
-    });
+    console.log(`[Encoder] Captured ${frames.length} frames, total storyboard = ${currentSec()} s. Encoding MP4...`);
 
-    console.log(`[Encoder] Captured ${frames.length} live frames, total storyboard = ${(timeline.reduce((s, x) => s + x.durationMs, 0) / 1000).toFixed(1)} s. Encoding H.264 MP4...`);
-
-    // Spin up ephemeral local encoder server to feed frames and receive MP4 binary
     let uploadedBytes = 0;
-    const encHtml = buildEncoderPageHtml(timeline, W, H, fps);
+    const encHtml = buildEncoderPageHtml(timeline, W, H, opts.fps);
     recSrv = http.createServer((req, res) => {
       if (req.url === '/encoder') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -756,7 +1189,11 @@ async function main() {
       const m = req.url?.match(/^\/frame\/(\d+)\.jpg$/);
       if (m) {
         const buf = frames[Number(m[1])];
-        if (!buf) { res.writeHead(404); res.end(); return; }
+        if (!buf) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'max-age=3600' });
         res.end(buf);
         return;
@@ -769,12 +1206,14 @@ async function main() {
         return;
       }
       if (req.url === '/upload-mp4' && req.method === 'POST') {
-        const ws = fs.createWriteStream(outPath);
-        req.on('data', (chunk) => { uploadedBytes += chunk.length; });
+        const ws = fs.createWriteStream(opts.outPath);
+        req.on('data', (chunk) => {
+          uploadedBytes += chunk.length;
+        });
         req.pipe(ws);
         ws.on('finish', () => {
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ saved: true, uploadedBytes, outPath }));
+          res.end(JSON.stringify({ saved: true, uploadedBytes, outPath: opts.outPath }));
         });
         ws.on('error', (err) => {
           res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -788,16 +1227,16 @@ async function main() {
     await new Promise((resolve) => recSrv.listen(0, '127.0.0.1', resolve));
     const recPort = recSrv.address().port;
 
-    // Reuse the SAME foreground active tab so Chrome never throttles captureStream / setTimeout!
     await cdp.goto(`http://127.0.0.1:${recPort}/encoder`, 500);
     const encRes = await cdp.evalJs(`window.runEncode()`);
+    const detectedCodec = detectMp4VideoCodec(opts.outPath);
 
-    // Verify saved MP4 decodes cleanly in Chrome <video> and capture 4 decoded frame previews
+    // Decode check + preview frame capture across opening, chapters, live clip, and BOTH ending cards
     const verifySrv = http.createServer((req, res) => {
       if (req.url === '/v.mp4') {
-        const stat = fs.statSync(outPath);
+        const stat = fs.statSync(opts.outPath);
         res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': stat.size, 'Accept-Ranges': 'bytes' });
-        fs.createReadStream(outPath).pipe(res);
+        fs.createReadStream(opts.outPath).pipe(res);
       } else {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end('<!doctype html><body style="margin:0;background:#000"><video id="v" muted src="/v.mp4" preload="auto" style="width:1600px;height:900px;display:block"></video></body>');
@@ -818,36 +1257,51 @@ async function main() {
       v.addEventListener('loadedmetadata', done, { once: true });
       setTimeout(done, 4000);
     })`);
-    const previewDir = path.join(path.dirname(outPath), 'video_preview_frames');
+
+    const previewDir = opts.previewDir || path.join(path.dirname(opts.outPath), 'video_preview_frames');
     fs.mkdirSync(previewDir, { recursive: true });
-    const previewShots = [];
-    for (const sec of [2, 16, 52, 92]) {
+    const previewShots = {};
+    for (const [label, sec] of Object.entries(chapterMarks)) {
       await cdp.evalJs(`new Promise((resolve) => {
         const v = document.getElementById('v');
         v.onseeked = () => resolve(true);
-        v.currentTime = Math.min(Math.max(0, (v.duration || 100) - 1), ${sec});
+        v.currentTime = Math.min(Math.max(0, (v.duration || 100) - 0.5), ${sec});
         setTimeout(() => resolve(false), 2000);
       })`);
-      await sleep(180);
+      await sleep(200);
       const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
-      const shotPath = path.join(previewDir, `decoded_${String(sec).padStart(3, '0')}s.png`);
+      const shotPath = path.join(previewDir, `decoded_${label}_${Math.round(sec)}s.png`);
       fs.writeFileSync(shotPath, Buffer.from(data, 'base64'));
-      previewShots.push(shotPath);
+      previewShots[label] = shotPath;
     }
     cdp.close();
     await new Promise((resolve) => verifySrv.close(resolve));
 
-    console.log(JSON.stringify({
-      ok: true,
-      outPath,
-      fileSizeMB: +(fs.statSync(outPath).size / (1024 * 1024)).toFixed(2),
-      capturedFrames: frames.length,
-      encodeResult: encRes,
-      videoDecodeCheck: meta,
-      previewShots
-    }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          outPath: opts.outPath,
+          fileSizeMB: +(fs.statSync(opts.outPath).size / (1024 * 1024)).toFixed(2),
+          detectedCodec,
+          capturedFrames: frames.length,
+          encodeResult: encRes,
+          videoDecodeCheck: meta,
+          dynamicCardLines: {
+            testLine: testLine.text,
+            natLine: natLine.text,
+            spiceLine: spiceLine.text
+          },
+          chapterMarks,
+          previewShots
+        },
+        null,
+        2
+      )
+    );
   } finally {
     if (chrome) await chrome.shutdown();
+    if (clipSrv) await new Promise((resolve) => clipSrv.close(resolve));
     if (recSrv) await new Promise((resolve) => recSrv.close(resolve));
     await new Promise((resolve) => wbSrv.close(resolve));
   }
