@@ -11,7 +11,7 @@
 
 常规 PCB 工具的“等长绕线”仅按 **2D 毫米几何长度**拉齐，但高速 DDR3 / DDR3L / DDR4 / LPDDR4 走线决定成败的是 **物理飞行时间（ps）与通道信号完整性**：
 
-1. **跨层相速度陷阱（Cross-Layer Velocity Trap）**：在嘉立创 6 层板（`JLC06161H-3313`）上，外层微带线相速度约 `172–178 mm/ns`（约 `5.7 ps/mm`），内层带状线相速度约 `144–148 mm/ns`（约 `6.9 ps/mm`），再叠加过孔 Z 向穿透延时。两条 2D 平面长度差为 `0.00 mm` 的跨层走线，实际潜伏高达 **49.26 ps**（统一正式参数下 `ngspice-47` 独立复证阶跃时延差 **59.3 ps**）隐藏偏斜，直接吞噬 LPDDR4-3200（UI = `312.5 ps`）有效采样窗口。
+1. **跨层相速度陷阱（Cross-Layer Velocity Trap）**：在嘉立创 6 层板（`JLC06161H-3313`）上，外层微带线相速度约 `172–178 mm/ns`（约 `5.7 ps/mm`），内层带状线相速度约 `144–148 mm/ns`（约 `6.9 ps/mm`），再叠加过孔 Z 向穿透延时。两条 2D 平面长度差为 `0.00 mm` 的跨层走线，模型计算的飞行时间差高达 **49.26 ps**（在统一阶跃 $t_{50}$ 口径下，ABCD 模型为 **59.2 ps**，`ngspice-47` 无损线模型为 **59.3 ps**，偏差 **0.1 ps**；飞行时间差与阶跃 $t_{50}$ 为两种不同口径，报告中均独立分列）。
 2. **多颗粒拓扑、端接支路尾巴与参考面盲区**：Fly-by 菊花链颗粒时延梯度、T 型分支不对称反射、DRAM 焊盘之后的分裂端接支路、相邻参考平面跨分割以及 `0R` 串联端接失配，在常规 ERC/DRC 中无法检出。
 3. **蛇形自耦与改线安全**：间距过密（`< 3W`）的蛇形绕线会引起奇模自耦加速效应；粗暴覆写输出目录或同名文件存在误删原工程或覆盖用户新增文件的风险。
 
@@ -49,47 +49,68 @@
 
 ---
 
-## 3 分钟快速上手（零安装依赖 · 干净环境一键复现）
+## 快速开始（零安装依赖 · 干净克隆复现顺序）
 
-前置环境：**Node.js ≥ 20**（离线分析、调优、交互式工作台与单元测试无需任何外部 npm 包；原生重开签核自动探测本机 **嘉立创 EDA 专业版 `lceda-pro` CLI**；独立瞬态交叉验证自动探测 `ngspice_con`）。
+基础前置环境：**Node.js ≥ 20**（离线分析、调优、交互式工作台与单元测试无需安装任何第三方 npm 包）。
 
-```bash
-# 1. 检测本地运行环境与 lceda-pro CLI 桥接状态
+Windows PowerShell（Linux/macOS 将 `npm.cmd` 替换为 `npm`）：
+
+```powershell
 node bin/ddr-tunepro.mjs doctor
-
-# 2. 运行全部 39 项自动化测试（物理公式、统一参数 ngspice-47 瞬态交叉验证、3 块真实开源外部 DDR 板卡、盲测网络名置换/字节组重命名泛化、5 工艺角 PVT 敏感性、全目标冲突防覆盖/多通道隔离/载荷一致性、三维度统一状态判定/工程导入校验、受跟踪工作台与现场盲测 API、4 项 MCP 工具及 4 案例端到端闭环）
-npm run test:all
-
-# 2b. 运行真实 Chrome 浏览器端到端交互与离线移动端验收脚本（输出截图与结构化日志）
-npm run verify:browser -- --mode after --out ./output/browser-verify
-
-# 2c. 自动录制 1600×900 端到端实操演示视频（零依赖原生 H.264 MP4）
-npm run record:demo -- --out ./output/DDR-TunePro_demo_1600x900.mp4
-
-# 3. 只读分析单套工程（示例：外部开源 6 层 DDR3L / 6 层 LPDDR4 / 8 层双 DDR3L 真实板卡）
-node bin/ddr-tunepro.mjs analyze examples/external_orangecrab_r021_ddr3l_repaired --profile DDR3L-1600
-node bin/ddr-tunepro.mjs analyze examples/external_antmicro_lpddr4 --profile LPDDR4-3200
-node bin/ddr-tunepro.mjs analyze examples/external_butterstick_r10_ddr3l --profile DDR3L-1600
-
-# 4. 运行 5 工艺角板材制造偏差（εr/H/W）与硅片驱动 PVT（Zdrv ±15%）敏感性分析
-node bin/ddr-tunepro.mjs sensitivity examples/case2_ddr3_tbranch_termination
-
-# 5. 一键生成全部 4 套内置基准工程与 3 块真实外部实板的交互式离线报告
-npm run benchmarks:run
-npm run external:reports
-
-# 6. 启动已入库受跟踪的交互式工程工作台（src/workbench/server.mjs，内置「分析本地工程」现场盲测入口与左右同步传播动画）
-npm run workbench
-# 或直接执行：node bin/ddr-tunepro.mjs serve --port 18765
-
-# 7. 若本机已安装嘉立创 EDA 专业版，可通过无头命令拉起桥接并执行 4/4 原生重开 DRC / 铺铜 / 飞线复验
-"C:\Program Files\lceda-pro\lceda-pro.exe" open --headless true
-node bin/ddr-tunepro.mjs benchmark --verify --overwrite
-"C:\Program Files\lceda-pro\lceda-pro.exe" stop
-
-# 8. 运行统一正式参数的独立 ngspice-47 跨 5 套工程瞬态交叉仿真与 6 档端接扫参验证
-npm run validate:ngspice
+npm.cmd run test:all
+npm.cmd run benchmarks:run
+npm.cmd run external:reports
+npm.cmd run workbench
 ```
+
+执行完上述 5 步后，浏览器访问 `http://127.0.0.1:18765` 即可打开交互式工作台（含「交互演示」「工程分析」「验证中心」与「打开工程」本地只读分析入口）。
+
+> **测试结果与环境口径说明**：
+> - **默认干净克隆环境（未在 `PATH` 或 `NGSPICE_PATH` 配置 `ngspice`）**：`npm run test:all` 实测 **`40` 通过、`0` 失败、`1` 跳过**（跳过的 1 项为 `ngspice` 实时瞬态交叉验证；仓库内预置的交叉仿真存档 `docs/validation/ngspice-crosscheck.json` 生成日期为 **`2026-12-27`**，不捆绑任何本机私有路径）。
+> - **配置本机 `NGSPICE_PATH` 后**：`npm run test:all` 实测 **`41` 通过、`0` 失败、`0` 跳过**。
+> - **普通 `npm run benchmarks:run` 不会执行嘉立创 EDA 原生重开**（仅执行 `lceda-pro format validate` 若检测到 CLI），因此此时工作台原生复验列会如实显示「待执行」；如需执行原生重开签核，请见下方可选验证。
+
+---
+
+## 可选验证与进阶命令
+
+以下进阶验证需要额外本地工具，均已内置前置条件检查，缺少前提时会输出中文提示并以非零状态码退出：
+
+1. **嘉立创 EDA 专业版原生无头重开复验（需本机安装 `lceda-pro` CLI 并启动桥接）**：
+   ```powershell
+   & 'C:\Program Files\lceda-pro\lceda-pro.exe' open --headless true
+   node bin/ddr-tunepro.mjs doctor   # 确认 bridgeConnected: true
+   node bin/ddr-tunepro.mjs benchmark --verify --overwrite
+   & 'C:\Program Files\lceda-pro\lceda-pro.exe' stop
+   ```
+   > 若桌面端桥接未连接，`benchmark --verify` 会如实记录 `BRIDGE_OFFLINE`（环境不可用），绝不会伪装为通过。录制 4/4 原生通过视频前，请确认当前取用的 `benchmark-summary.json` 已完成 `--verify` 复验。
+
+2. **真实 Chrome 浏览器端到端验收与 7 组异常探针校验（需 Node.js ≥ 22 全局 `WebSocket` + 本机 Chrome/Edge + 先完成上面第 3、4 步生成 7 份报告）**：
+   ```powershell
+   npm.cmd run verify:browser -- --mode after --out ./output/browser-verify
+   # 反向破坏预期自检（必须以非零状态码退出，证明脚本能拦截误报）：
+   node scripts/browser-e2e-verify.mjs --self-test-fail
+   ```
+
+3. **录制 1600×900 演示视频（需 Node.js ≥ 22 + 本机 Chrome/Edge + 全部 7 份报告）**：
+   ```powershell
+   # 传入同次测试日志，脚本自动检测实际 MP4 编码盒（Chrome 159 实测为 H.264 / avc1.640028，无音轨）
+   node scripts/record-demo-video.mjs --out ./output/DDR-TunePro_demo_1600x900.mp4 --test-log ./test.log
+   ```
+   > 所有测试计数、原生复验状态与 SPICE 指标均动态读取自传入的 `--test-log`、`benchmark-summary.json` 与 `ngspice-crosscheck.json`，缺证据或桥接离线时标注「未验证 / 跳过 / 环境不可用」；加 `--require-native-pass` 可在原生非 4/4 通过时直接中止录制。
+
+4. **独立 `ngspice-47` 瞬态交叉仿真（需设置 `NGSPICE_PATH` 或 `PATH` 中存在 `ngspice_con`）**：
+   ```powershell
+   npm.cmd run validate:ngspice
+   ```
+
+5. **单工程只读分析与 5 工艺角敏感性**：
+   ```powershell
+   node bin/ddr-tunepro.mjs analyze examples/external_orangecrab_r021_ddr3l_repaired --profile DDR3L-1600
+   node bin/ddr-tunepro.mjs analyze examples/external_antmicro_lpddr4 --profile LPDDR4-3200
+   node bin/ddr-tunepro.mjs analyze examples/external_butterstick_r10_ddr3l --profile DDR3L-1600
+   node bin/ddr-tunepro.mjs sensitivity examples/case2_ddr3_tbranch_termination
+   ```
 
 ---
 
@@ -100,7 +121,7 @@ npm run validate:ngspice
 | 基准案例 | JEDEC 规格 | 差分对内偏斜 (ps) | 字节组 DQ↔DQS (ps) | ADDR/CMD↔CK (ps) | T 分支不对称 (ps) | 同网同端眼图对照（纯波形 → 系统眼宽 / 过冲） | 时序裁决 (`timingAfter`) | 嘉立创 EDA 原生重开 (`nativeVerify`) |
 |---|---|---:|---:|---:|---:|---|---|---|
 | **Case 1** (`case1_ddr3l_flyby_6layer`) | DDR3L-1600 | `47.17 → 0` | `69.42 → 0` | `47.87 → 0` | `0 → 0` | `DQ7 → U2`：波形 `605.5 → 605.5 ps`；系统 `536.0 → 605.5 ps`；过冲 `1.3% → 1.3%` | **`PASS`** | **`PASS` (`drcState=passed`, DRC=0, 飞线=0, 铺铜 `2/2`)** |
-| **Case 2** (`case2_ddr3_tbranch_termination`) | DDR3L-1600 (ADDR 1T=800MT/s) | `73.36 → 0` | `—` | `39.24 → 2.56` | `133.70 → 0` | `A0 → U3`：波形 `1132.8 → 1171.9 ps`；系统 `1093.6 → 1169.3 ps`；过冲 **`39.6% → 0%`** | **`PASS`** | **`PASS` (`drcState=passed`, DRC=0, 飞线=0, 铺铜 `2/2`)** |
+| **Case 2** (`case2_ddr3_tbranch_termination`) | DDR3L-1600 (ADDR 1T=800MT/s) | `73.36 → 0` | `—` | `39.24 → 2.56` | `133.70 → 0` | `A0 → U3`：原走线加 22 Ω 过冲 `5.7%`；改线和端接联合优化后过冲 **`39.6% → 0%`**、系统眼宽 `1093.6 → 1169.3 ps`、眼高下降 `21.5%` | **`PASS`** | **`PASS` (`drcState=passed`, DRC=0, 飞线=0, 铺铜 `2/2`)** |
 | **Case 3** (`case3_lpddr4_crosslayer_trap`) | LPDDR4-3200 | `0 → 0` | `49.26 → 0`（平面差 `0.00 mm`） | `—` | `—` | `DM0 → U2`：波形 `293.0 → 293.0 ps`；系统 `243.7 → 293.0 ps`；过冲 `0.3% → 0.3%` | **`PASS`** | **`PASS` (`drcState=passed`, DRC=0, 飞线=0, 铺铜 `2/2`)** |
 | **Case 4** (`case4_adversarial_split_congested`) | DDR4-2400 | `0 → 0` | **`30.77 → 15.72`**（降幅 **`48.91%`**，Minimax 防退化；5 网跨分割 + 2 网走廊阻塞） | `—` | `—` | `DQ3 → U2`：波形 `390.6 → 390.6 ps`；系统 `359.9 → 375.2 ps`；过冲 `0.6% → 0.6%` | **`FAIL`**（预期：仍余跨分割与受阻网，需先人工修补参考面并扩宽走廊） | **`PASS` (`drcState=passed`, DRC=0, 飞线=0, 铺铜 `3/3`)** |
 

@@ -15,9 +15,276 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createWorkbenchServer } from '../src/workbench/server.mjs';
+import { CANONICAL_BENCHMARK_CASES } from '../src/report/verification-status.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
+
+const REQUIRED_REPORTS = [
+  'benchmarks/benchmark-summary.json',
+  'benchmarks/case1_ddr3l_flyby_6layer_tuned/ddr-tunepro-report.html',
+  'benchmarks/case2_ddr3_tbranch_termination_tuned/ddr-tunepro-report.html',
+  'benchmarks/case3_lpddr4_crosslayer_trap_tuned/ddr-tunepro-report.html',
+  'benchmarks/case4_adversarial_split_congested_tuned/ddr-tunepro-report.html',
+  'orangecrab_audit.html',
+  'antmicro_lpddr4_audit.html',
+  'butterstick_r10_audit.html'
+];
+
+function checkPrerequisites(outputRoot) {
+  if (typeof WebSocket !== 'function' || typeof fetch !== 'function') {
+    console.error('[前置检查失败] scripts/browser-e2e-verify.mjs 需要 Node.js >= 22（全局 WebSocket 与 fetch）。');
+    console.error(`当前 Node.js 版本：${process.version}。基础 CLI（doctor / test:all / benchmarks:run / workbench）仅需 Node.js >= 20。`);
+    process.exit(2);
+  }
+  const missing = REQUIRED_REPORTS.filter((rel) => !fs.existsSync(path.join(outputRoot, rel)));
+  if (missing.length > 0) {
+    console.error('[前置检查失败] 缺少离线报告或基准汇总文件，无法执行浏览器端到端验证：');
+    for (const m of missing) console.error(`  - ${path.join(outputRoot, m)}`);
+    console.error('\n请先按顺序生成全部 7 份离线报告：');
+    console.error('  1. npm run benchmarks:run');
+    console.error('  2. npm run external:reports');
+    console.error('（如需包含嘉立创 EDA 原生重开复验，请在连接桌面端后运行：node bin/ddr-tunepro.mjs benchmark --verify）');
+    process.exit(2);
+  }
+}
+
+function buildProbeFixtureSuite(tmpDir) {
+  const batchTs = '2026-12-29T02:45:00.000Z';
+  const specs = [
+    { caseId: CANONICAL_BENCHMARK_CASES[0], profile: 'DDR3L-1600', timingAfter: 'PASS', byteLaneCount: 2, byteLanePs: 0, addrCmdPs: 0, tBranchPs: 0, splitNets: 0, errorCount: 0, pourCount: 2 },
+    { caseId: CANONICAL_BENCHMARK_CASES[1], profile: 'DDR3L-1600', timingAfter: 'PASS', byteLaneCount: 0, byteLanePs: 0, addrCmdPs: 2.56, tBranchPs: 0, splitNets: 0, errorCount: 0, pourCount: 2 },
+    { caseId: CANONICAL_BENCHMARK_CASES[2], profile: 'LPDDR4-3200', timingAfter: 'PASS', byteLaneCount: 1, byteLanePs: 0, addrCmdPs: 0, tBranchPs: 0, splitNets: 0, errorCount: 0, pourCount: 2 },
+    { caseId: CANONICAL_BENCHMARK_CASES[3], profile: 'DDR4-2400', timingAfter: 'FAIL', byteLaneCount: 1, byteLanePs: 15.72, addrCmdPs: 0, tBranchPs: 0, splitNets: 5, errorCount: 6, pourCount: 3 }
+  ];
+  const baseRows = specs.map((s) => {
+    const cDir = path.join(tmpDir, `${s.caseId}_tuned`);
+    fs.mkdirSync(cDir, { recursive: true });
+    const htmlPath = path.join(cDir, 'ddr-tunepro-report.html');
+    const jsonPath = path.join(cDir, 'ddr-tunepro-report.json');
+    const fmt = { ok: true, errorCount: 0, warningCount: 0, checkedAt: batchTs };
+    const hv = {
+      status: 'PASS',
+      ok: true,
+      drcState: 'passed',
+      drcCount: 0,
+      ratlineCount: 0,
+      pourCount: s.pourCount,
+      rebuiltPouredCount: s.pourCount,
+      verifiedAt: batchTs
+    };
+    fs.writeFileSync(htmlPath, '<!doctype html>', 'utf8');
+    fs.writeFileSync(
+      jsonPath,
+      JSON.stringify(
+        {
+          generatedAt: batchTs,
+          profile: s.profile,
+          verdicts: { timingAfter: s.timingAfter, nativeVerify: 'PASS' },
+          before: { byteLaneWorstSkewPs: s.caseId.includes('case3') ? 49.26 : 30.77 },
+          after: {
+            status: s.timingAfter,
+            byteLaneCount: s.byteLaneCount,
+            byteLaneWorstSkewPs: s.byteLanePs,
+            intraPairWorstSkewPs: 0,
+            addrCmdWorstSkewPs: s.addrCmdPs,
+            tBranchWorstAsymPs: s.tBranchPs,
+            splitCrossingNetCount: s.splitNets,
+            disconnectedNetCount: 0,
+            errorCount: s.errorCount
+          },
+          formatCheck: fmt,
+          headlessVerify: hv
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+    return {
+      case: s.caseId,
+      generatedAt: batchTs,
+      profile: s.profile,
+      verdicts: { timingAfter: s.timingAfter, nativeVerify: 'PASS' },
+      byteLanePs: `30.77 -> ${s.byteLanePs}`,
+      intraPairPs: '0 -> 0',
+      addrCmdPs: `39.24 -> ${s.addrCmdPs}`,
+      tBranchAsymPs: `0 -> ${s.tBranchPs}`,
+      splitNets: s.splitNets,
+      formatCheck: fmt,
+      headlessVerify: hv,
+      reportHtml: htmlPath
+    };
+  });
+
+  const transforms = {
+    control: (x) => x,
+    'no-counts': (x) => {
+      x[0].headlessVerify = { status: 'PASS', ok: true };
+      x[0].formatCheck = { ok: true };
+      return x;
+    },
+    'bad-drc-and-pour': (x) => {
+      Object.assign(x[0].headlessVerify, { drcState: 'failed', rebuiltPouredCount: 0 });
+      return x;
+    },
+    'false-timing-pass': (x) => {
+      x[3].verdicts.timingAfter = 'PASS';
+      return x;
+    },
+    'missing-case4': (x) => x.slice(0, 3),
+    'duplicate-case1': (x) => [x[0], x[1], x[2], x[0]],
+    'positive-drc': (x) => {
+      x[0].headlessVerify.drcCount = 2;
+      return x;
+    }
+  };
+
+  const out = {};
+  for (const [name, fn] of Object.entries(transforms)) {
+    const p = path.join(tmpDir, `probe-${name}.json`);
+    fs.writeFileSync(p, JSON.stringify(fn(structuredClone(baseRows)), null, 2), 'utf8');
+    out[name] = p;
+  }
+  return out;
+}
+
+const RGB_OK = 'rgb(22, 131, 92)';
+const RGB_WARN = 'rgb(180, 83, 9)';
+const RGB_ERR = 'rgb(200, 64, 64)';
+
+async function runSevenChromeProbes(cdp, outputRoot, outDir, onlyKeys = null) {
+  const probeTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_chrome_probes_'));
+  const probePaths = buildProbeFixtureSuite(probeTmp);
+  const results = {};
+  await cdp.setViewport(1440, 900, false);
+
+  try {
+    const keys = onlyKeys || Object.keys(probePaths);
+    for (const key of keys) {
+      const summaryPath = probePaths[key];
+      const pSrv = createWorkbenchServer({ outputRoot, benchmarkSummaryPath: summaryPath });
+      await new Promise((resolve) => pSrv.listen(0, '127.0.0.1', resolve));
+      const pBase = `http://127.0.0.1:${pSrv.address().port}/`;
+      try {
+        const api = await (await fetch(`${pBase}api/status`)).json();
+        await cdp.goto(pBase, 420);
+        await cdp.evalJs(`document.querySelector('[data-pillar="verify"]').click()`);
+        await sleep(550);
+        const ui = await cdp.evalJs(`(() => {
+          const root = document.getElementById('verify-root');
+          const fmtEl = root.querySelector('[data-kpi="format"]');
+          const natEl = root.querySelector('[data-kpi="native"]');
+          const rows = [...root.querySelectorAll('table.v-tbl tbody tr')].slice(0, 4).map((tr) => {
+            const tds = [...tr.querySelectorAll('td')];
+            const pillInfo = (td) => {
+              const p = td?.querySelector('.pill');
+              return {
+                text: td?.innerText.trim() || '',
+                pillText: p?.innerText.trim() || '',
+                pillCls: p?.className || '',
+                pillColor: p ? getComputedStyle(p).color : ''
+              };
+            };
+            return {
+              name: tds[0]?.innerText.trim() || '',
+              timing: pillInfo(tds[2]),
+              format: pillInfo(tds[3]),
+              native: pillInfo(tds[4])
+            };
+          });
+          const banner = root.querySelector('.scope-box')?.innerText.trim() || '';
+          return {
+            banner,
+            formatKpi: { text: fmtEl?.innerText.trim() || '', color: fmtEl ? getComputedStyle(fmtEl).color : '' },
+            nativeKpi: { text: natEl?.innerText.trim() || '', color: natEl ? getComputedStyle(natEl).color : '' },
+            fullTextHead: root.innerText.split('第三方')[0].slice(0, 1200),
+            rows
+          };
+        })()`);
+        const shotPath = outDir ? path.join(outDir, `probe_${key}.png`) : null;
+        if (shotPath) await cdp.screenshot(shotPath);
+        results[key] = { api, ui, screenshot: shotPath };
+      } finally {
+        await new Promise((resolve) => pSrv.close(resolve));
+      }
+    }
+  } finally {
+    fs.rmSync(probeTmp, { recursive: true, force: true });
+  }
+  return results;
+}
+
+function evaluateProbeAssertions(probeResults, assertions, { selfTestFail = false } = {}) {
+  const check = (name, cond, detail) => assertions.push({ name, ok: Boolean(cond), detail });
+
+  if (selfTestFail) {
+    const bad = probeResults['bad-drc-and-pour'];
+    check(
+      'SELF_TEST_INTENTIONAL_FAILURE',
+      bad?.ui?.nativeKpi?.text?.includes('4/4 DRC 通过'),
+      `Deliberately expected false-green '4/4 DRC 通过' on bad-drc-and-pour; actual UI showed '${bad?.ui?.nativeKpi?.text}' (${bad?.ui?.nativeKpi?.color})`
+    );
+    return;
+  }
+
+  // 1. control
+  const ctrl = probeResults.control;
+  check('probe_control_api_format_pass', ctrl?.api?.formatSummary?.state === 'PASSED', ctrl?.api?.formatSummary?.label);
+  check('probe_control_api_native_pass', ctrl?.api?.nativeSummary?.state === 'PASSED' && ctrl?.api?.nativeSummary?.label === '4/4 DRC 通过', ctrl?.api?.nativeSummary?.label);
+  check('probe_control_ui_green', ctrl?.ui?.formatKpi?.color === RGB_OK && ctrl?.ui?.nativeKpi?.color === RGB_OK, `${ctrl?.ui?.formatKpi?.color} / ${ctrl?.ui?.nativeKpi?.color}`);
+  check('probe_control_case4_fail', ctrl?.ui?.rows?.[3]?.timing?.pillColor === RGB_ERR && ctrl?.ui?.rows?.[3]?.timing?.text.includes('15.72'), ctrl?.ui?.rows?.[3]?.timing?.text);
+
+  // 2. no-counts -> INCOMPLETE (warn), NEVER green or 4/4 DRC 通过
+  const nc = probeResults['no-counts'];
+  check('probe_nocounts_api_incomplete', nc?.api?.formatSummary?.state === 'INCOMPLETE' && nc?.api?.nativeSummary?.state === 'INCOMPLETE', `${nc?.api?.formatSummary?.state} / ${nc?.api?.nativeSummary?.state}`);
+  check('probe_nocounts_ui_warn_not_green', nc?.ui?.formatKpi?.color === RGB_WARN && nc?.ui?.nativeKpi?.color === RGB_WARN && !nc?.ui?.nativeKpi?.text.includes('4/4 DRC 通过'), `${nc?.ui?.formatKpi?.text} (${nc?.ui?.formatKpi?.color}) | ${nc?.ui?.nativeKpi?.text} (${nc?.ui?.nativeKpi?.color})`);
+  check('probe_nocounts_ui_prompt_reverify', nc?.ui?.fullTextHead.includes('记录不完整') && nc?.ui?.fullTextHead.includes('重新验证'), nc?.ui?.fullTextHead.slice(0, 260));
+
+  // 3. bad-drc-and-pour -> FAILED (red), names 铺铜 0/2, NEVER green
+  const bp = probeResults['bad-drc-and-pour'];
+  check('probe_badpour_api_failed', bp?.api?.nativeSummary?.state === 'FAILED' && bp?.api?.nativeSummary?.label.includes('铺铜 0/2'), bp?.api?.nativeSummary?.label);
+  check('probe_badpour_ui_red_pour02', bp?.ui?.nativeKpi?.color === RGB_ERR && bp?.ui?.nativeKpi?.text.includes('铺铜 0/2') && !bp?.ui?.nativeKpi?.text.includes('4/4 DRC 通过'), `${bp?.ui?.nativeKpi?.text} (${bp?.ui?.nativeKpi?.color})`);
+  check('probe_badpour_case1_row_red', bp?.ui?.rows?.[2]?.native?.pillColor === RGB_ERR && bp?.ui?.rows?.[2]?.native?.text.includes('铺铜 0/2'), bp?.ui?.rows?.[2]?.native?.text);
+
+  // 4. false-timing-pass -> Case 4 summary/detail conflict, red, shows 15.72 ps / 12 ps / 3.72 ps
+  const ft = probeResults['false-timing-pass'];
+  const c4Row = ft?.ui?.rows?.[3]?.timing;
+  check('probe_falsetiming_api_conflict', ft?.api?.byCase?.[CANONICAL_BENCHMARK_CASES[3]]?.timing?.label === '摘要与明细冲突', ft?.api?.byCase?.[CANONICAL_BENCHMARK_CASES[3]]?.timing?.reason);
+  check(
+    'probe_falsetiming_ui_red_numbers',
+    c4Row?.pillColor === RGB_ERR &&
+      c4Row?.pillText === '摘要与明细冲突' &&
+      c4Row?.text.includes('15.72') &&
+      c4Row?.text.includes('12') &&
+      c4Row?.text.includes('3.72') &&
+      !c4Row?.pillText.includes('时序计算通过'),
+    c4Row?.text
+  );
+
+  // 5. missing-case4 -> denominator /4 preserved on BOTH API and UI
+  const mc = probeResults['missing-case4'];
+  check('probe_missing_api_3of4', mc?.api?.formatSummary?.total === 4 && mc?.api?.formatSummary?.passed === 3 && mc?.api?.nativeSummary?.total === 4 && mc?.api?.nativeSummary?.passed === 3, `${mc?.api?.formatSummary?.label} | ${mc?.api?.nativeSummary?.label}`);
+  check('probe_missing_ui_3of4_match', mc?.ui?.formatKpi?.text.includes('3/4') && mc?.ui?.nativeKpi?.text.includes('3/4') && mc?.ui?.rows?.[3]?.timing?.pillText === '未生成', `${mc?.ui?.formatKpi?.text} | ${mc?.ui?.nativeKpi?.text}`);
+
+  // 6. duplicate-case1 -> INVALID (red) on BOTH API and UI
+  const dc = probeResults['duplicate-case1'];
+  check('probe_dup_api_invalid', dc?.api?.suiteIntegrity?.ok === false && dc?.api?.formatSummary?.state === 'INVALID' && dc?.api?.nativeSummary?.state === 'INVALID', `${dc?.api?.formatSummary?.label} | ${dc?.api?.nativeSummary?.label}`);
+  check(
+    'probe_dup_ui_red_invalid',
+    dc?.ui?.formatKpi?.color === RGB_ERR &&
+      dc?.ui?.nativeKpi?.color === RGB_ERR &&
+      dc?.ui?.formatKpi?.text.includes('记录异常') &&
+      dc?.ui?.nativeKpi?.text.includes('记录异常') &&
+      dc?.ui?.fullTextHead.includes('重复案例'),
+    `${dc?.ui?.formatKpi?.text} (${dc?.ui?.formatKpi?.color}) | ${dc?.ui?.nativeKpi?.text}`
+  );
+
+  // 7. positive-drc -> red 检出 2 项 DRC 违规
+  const pd = probeResults['positive-drc'];
+  check('probe_posdrc_api_2', pd?.api?.nativeSummary?.state === 'FAILED' && pd?.api?.nativeSummary?.totalDrcViolations === 2, pd?.api?.nativeSummary?.label);
+  check('probe_posdrc_ui_red_2', pd?.ui?.nativeKpi?.color === RGB_ERR && pd?.ui?.nativeKpi?.text.includes('检出 2 项 DRC 违规'), `${pd?.ui?.nativeKpi?.text} (${pd?.ui?.nativeKpi?.color})`);
+}
 
 function parseFlags(argv) {
   const flags = {};
@@ -276,12 +543,37 @@ async function measureFirstScreen(cdp) {
 
 async function run() {
   const flags = parseFlags(process.argv.slice(2));
-  const outDir = path.resolve(flags.out || path.join(REPO_ROOT, 'output', 'browser_verify'));
+  const outputRoot = path.resolve(flags['output-root'] || path.join(REPO_ROOT, 'output'));
+  const selfTestFail = Boolean(flags['self-test-fail']);
+  const outDir = path.resolve(flags.out || path.join(outputRoot, 'browser_verify'));
   const mode = flags.mode || 'after';
   const port = Number(flags.port || 18771);
+
+  if (selfTestFail) {
+    if (typeof WebSocket !== 'function' || typeof fetch !== 'function') {
+      console.error('[SELF-TEST] Requires Node.js >= 22');
+      process.exit(2);
+    }
+    const chrome = await launchChromeCdp();
+    try {
+      const probeRes = await runSevenChromeProbes(chrome.cdp, outputRoot, null, ['bad-drc-and-pour']);
+      const assertions = [];
+      evaluateProbeAssertions(probeRes, assertions, { selfTestFail: true });
+      const failed = assertions.filter((a) => !a.ok);
+      console.error(JSON.stringify({ selfTestFail: true, failedCount: failed.length, failed }, null, 2));
+      process.exit(failed.length > 0 ? 1 : 0);
+    } finally {
+      await chrome.shutdown();
+    }
+  }
+
+  checkPrerequisites(outputRoot);
   fs.mkdirSync(outDir, { recursive: true });
 
-  const srv = createWorkbenchServer();
+  const srv = createWorkbenchServer({
+    outputRoot,
+    benchmarkSummaryPath: path.join(outputRoot, 'benchmarks', 'benchmark-summary.json')
+  });
   await new Promise((resolve) => srv.listen(port, '127.0.0.1', resolve));
   const baseUrl = `http://127.0.0.1:${port}/`;
 
@@ -794,6 +1086,11 @@ async function run() {
     };
 
     // =========================================================================
+    // P0-1B. ALL 7 VERIFICATION FAULT PROBES (Real Server API + Chrome UI)
+    // =========================================================================
+    report.p0_1_sevenProbes = await runSevenChromeProbes(cdp, outputRoot, outDir);
+
+    // =========================================================================
     // P0-3. OFFLINE STANDALONE 7 REPORTS AT 390x844 (Real file:// + Offline!)
     // =========================================================================
     await cdp.setViewport(390, 844, true);
@@ -804,7 +1101,7 @@ async function run() {
       uploadThroughput: 0
     });
 
-    const outRoot = path.join(REPO_ROOT, 'output');
+    const outRoot = outputRoot;
     const standaloneFiles = [
       'benchmarks/case1_ddr3l_flyby_6layer_tuned/ddr-tunepro-report.html',
       'benchmarks/case2_ddr3_tbranch_termination_tuned/ddr-tunepro-report.html',
@@ -932,9 +1229,84 @@ async function run() {
     await new Promise((resolve) => srv.close(resolve));
   }
 
+  // =========================================================================
+  // STRICT ASSERTION GATE (Non-zero exit on ANY regression or false-green!)
+  // =========================================================================
+  const assertions = [];
+  const check = (name, cond, detail = '') => assertions.push({ name, ok: Boolean(cond), detail });
+
+  check('zero_page_errors', report.pageErrors.length === 0, JSON.stringify(report.pageErrors));
+  check('zero_console_errors', report.consoleErrors.length === 0, JSON.stringify(report.consoleErrors));
+  check('zero_http_errors', report.httpErrors.length === 0, JSON.stringify(report.httpErrors));
+
+  for (const vp of ['1920x1080', '1440x900', '1280x720', '390x844']) {
+    const m = report.homepageFreeze[vp];
+    check(`home_${vp}_no_overflow_no_overlap`, m && m.scrollWidth <= m.vw && !m.navOverlap && m.nwSingleLine !== false, JSON.stringify({ sw: m?.scrollWidth, vw: m?.vw, navOverlap: m?.navOverlap, nwSingleLine: m?.nwSingleLine }));
+  }
+  check('home_1440_bar_above_fold', report.homepageFreeze['1440x900']?.barBottom <= 900, String(report.homepageFreeze['1440x900']?.barBottom));
+  check('home_1280_bar_above_fold', report.homepageFreeze['1280x720']?.barBottom <= 720, String(report.homepageFreeze['1280x720']?.barBottom));
+  check('home_dark_mode', report.homepageFreeze.dark1440?.theme === 'dark', report.homepageFreeze.dark1440?.theme);
+
+  const pb = report.p1_2_playbackStateMachine;
+  check('playback_hold_and_resume_no_rewind', pb.reachedHold && pb.pausedDuringHold === '270.82 ps' && pb.stillPausedAt === '270.82 ps' && parseFloat(pb.afterResume230ms) > 270.82, JSON.stringify(pb));
+  check('playback_mid_resume_no_rewind', parseFloat(pb.midResume260ms) > 150, pb.midResume260ms);
+
+  const eng = report.p1_1_engineeringPage;
+  check('eng_pcb_top_1440', eng.engCase3Metrics?.pcbStageTopInViewport <= 340, String(eng.engCase3Metrics?.pcbStageTopInViewport));
+  check('eng_pcb_top_1280', eng.eng1280Top <= 340, String(eng.eng1280Top));
+  check(
+    'eng_case4_locate_dq1_dq2',
+    eng.case4Locate?.hasLocateBtn &&
+      eng.case4Locate?.drawerOpen &&
+      eng.case4Locate?.drawerTitle === 'DQ1' &&
+      eng.case4Locate?.selName.includes('DQ1') &&
+      eng.case4Locate?.dq2DrawerTitle === 'DQ2' &&
+      eng.case4Locate?.dq2SelName.includes('DQ2'),
+    JSON.stringify(eng.case4Locate)
+  );
+
+  const sw = report.p1_3_terminationChart;
+  check('case2_dual_subplots_and_keyboard', sw.hasDualSubplots && sw.hasYAxisTicks && sw.afterClick47.includes('47 Ω') && sw.afterArrowLeft.includes('33 Ω'), JSON.stringify({ dual: sw.hasDualSubplots, y: sw.hasYAxisTicks, c47: sw.afterClick47, left: sw.afterArrowLeft }));
+
+  const op = report.p0_2_openProject;
+  check('open_valid_inputs_200', op.apiTests.case3Folder.status === 200 && op.apiTests.case3PcbUpload.status === 200 && op.apiTests.chineseSpaceDir.status === 200 && op.apiTests.case3Folder.body.ddrNetCount === 11, 'folder/pcb/cn-space');
+  check('open_invalid_inputs_400', op.apiTests.manifestUploadReject.status === 400 && op.apiTests.emptyFileReject.status === 400 && op.apiTests.wrongExtReject.status === 400 && op.apiTests.invalidDirReject.status === 400, '4 invalid inputs rejected');
+  check('open_ui_recover_and_esc_hygiene', op.uiRecoverFolder?.dlgOpen === false && op.reopenHygiene?.dropTitle === '选择 .epcb2 单板文件' && op.reopenHygiene?.pathVal === '', JSON.stringify(op.reopenHygiene));
+
+  evaluateProbeAssertions(report.p0_1_sevenProbes, assertions);
+
+  check('offline_mobile_7_reports', report.p0_3_offlineMobile.length === 7 && report.p0_3_offlineMobile.every((r) => r.exists && r.scrollWidth <= 390 && !r.brandOverlapsNav && r.navAllInViewport && r.anchorTopAfterJump?.clear), `${report.p0_3_offlineMobile.filter((r) => r.exists).length}/7`);
+  check('offline_mobile_long_name', report.p0_3_longNameMobile && report.p0_3_longNameMobile.scrollWidth <= 390 && !report.p0_3_longNameMobile.overlaps && report.p0_3_longNameMobile.truncated, JSON.stringify(report.p0_3_longNameMobile));
+
+  const failedAssertions = assertions.filter((a) => !a.ok);
+  report.assertionsSummary = {
+    total: assertions.length,
+    passed: assertions.length - failedAssertions.length,
+    failed: failedAssertions.length,
+    failedItems: failedAssertions
+  };
+
   const logPath = path.join(outDir, `browser-verify-${mode}.json`);
   fs.writeFileSync(logPath, JSON.stringify(report, null, 2) + '\n', 'utf8');
-  console.log(JSON.stringify({ mode, logPath, pageErrors: report.pageErrors, consoleErrors: report.consoleErrors, httpErrors: report.httpErrors }, null, 2));
+  console.log(
+    JSON.stringify(
+      {
+        mode,
+        logPath,
+        assertions: report.assertionsSummary,
+        pageErrors: report.pageErrors,
+        consoleErrors: report.consoleErrors,
+        httpErrors: report.httpErrors
+      },
+      null,
+      2
+    )
+  );
+
+  if (failedAssertions.length > 0) {
+    console.error(`[FAIL] ${failedAssertions.length}/${assertions.length} browser verification assertions failed.`);
+    process.exit(1);
+  }
 }
 
 run().catch((err) => {
