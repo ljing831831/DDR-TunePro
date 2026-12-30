@@ -1,5 +1,6 @@
 node_modules/
 output/
+dist-pages/
 tools/*
 !tools/demo.mjs
 !tools/model-benchmark.mjs
