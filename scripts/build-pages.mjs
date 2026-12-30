@@ -137,7 +137,7 @@ function buildLandingHtml(ngspiceData) {
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
   }
   .brand {
-    display: flex; align-items: center; gap: 10px;
+    display: flex; align-items: center; gap: 10px; white-space: nowrap; flex-shrink: 0;
     font-weight: 700; font-size: 17px; letter-spacing: -0.02em; color: var(--text);
   }
   .brand-mark {
@@ -152,7 +152,7 @@ function buildLandingHtml(ngspiceData) {
   .nav-links { display: flex; align-items: center; gap: 22px; font-size: 14px; font-weight: 500; color: var(--text-2); }
   .nav-links a:hover { color: var(--accent); }
   .nav-cta {
-    display: inline-flex; align-items: center; gap: 6px;
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0;
     padding: 8px 15px; border-radius: 10px; font-size: 13.5px; font-weight: 600;
     background: var(--dark); color: #f8fafc; transition: transform .15s, background .15s;
   }
@@ -182,8 +182,8 @@ function buildLandingHtml(ngspiceData) {
   }
   .eyebrow-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
   .hero h1 {
-    margin: 0 0 18px; font-size: clamp(34px, 3.5vw, 46px);
-    line-height: 1.16; letter-spacing: -0.025em; font-weight: 800; color: var(--text);
+    margin: 0 0 18px; font-size: clamp(27px, 3.5vw, 46px);
+    line-height: 1.18; letter-spacing: -0.025em; font-weight: 800; color: var(--text);
   }
   .hero h1 .hl { color: var(--accent); }
   .hero-sub {
@@ -394,17 +394,47 @@ function buildLandingHtml(ngspiceData) {
 
   .code-panel {
     background: var(--dark); color: #e2ecf5; border-radius: 16px; padding: 20px 22px;
-    border: 1px solid rgba(94, 230, 210, 0.22); overflow-x: auto;
+    border: 1px solid rgba(94, 230, 210, 0.22); overflow-x: hidden; min-width: 0;
   }
   .code-head {
-    display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px;
     font-size: 13px; color: #94a3b8;
   }
   .copy-btn {
     padding: 5px 11px; border-radius: 8px; border: 1px solid rgba(94, 230, 210, 0.35);
     background: rgba(8, 127, 140, 0.22); color: #8cf1d5; font-size: 12.5px; font-weight: 600;
+    white-space: nowrap; flex-shrink: 0;
   }
-  pre { margin: 0; font-family: var(--mono); font-size: 13.5px; line-height: 1.7; color: #8cf1d5; }
+  pre {
+    margin: 0; font-family: var(--mono); font-size: 13.2px; line-height: 1.72; color: #8cf1d5;
+    white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+  }
+
+  .hw-banner {
+    position: relative; border-radius: 20px; overflow: hidden; margin-bottom: 30px;
+    min-height: 220px; background: #070d14;
+    border: 1px solid rgba(78, 230, 210, 0.24);
+    box-shadow: var(--shadow-dark);
+    display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); align-items: center;
+  }
+  .hw-banner-bg {
+    position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 62% 52%;
+    opacity: 0.72; pointer-events: none;
+  }
+  .hw-banner-scrim {
+    position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(96deg, rgba(7, 13, 20, 0.96) 0%, rgba(7, 13, 20, 0.82) 52%, rgba(7, 13, 20, 0.22) 100%);
+  }
+  .hw-banner-body { position: relative; z-index: 1; padding: 28px 32px; color: #f8fafc; }
+  .hw-banner-stats { display: flex; flex-wrap: wrap; gap: 18px 26px; margin-top: 14px; }
+  .hw-stat-v { font-family: var(--num); font-size: 26px; font-weight: 800; color: #5ee6d2; line-height: 1.1; }
+  .hw-stat-k { font-size: 12.5px; color: #b6c6d8; margin-top: 3px; }
+  .hw-banner-note {
+    position: relative; z-index: 1; align-self: end; justify-self: end;
+    padding: 6px 12px; margin: 14px 16px; border-radius: 999px;
+    background: rgba(7, 13, 20, 0.74); border: 1px solid rgba(148, 163, 184, 0.24);
+    font-size: 11.5px; color: #94a3b8;
+  }
 
   .scope-banner {
     margin-top: 22px; padding: 16px 20px; border-radius: 14px;
@@ -419,13 +449,25 @@ function buildLandingHtml(ngspiceData) {
   .foot-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; }
 
   @media (max-width: 980px) {
-    .hero-grid, .split-2 { grid-template-columns: 1fr; }
+    .hero-grid, .split-2, .hw-banner { grid-template-columns: 1fr; }
     .proof-grid { grid-template-columns: repeat(2, 1fr); }
     .nav-links { display: none; }
+    .hw-banner-scrim { background: linear-gradient(180deg, rgba(7, 13, 20, 0.92) 0%, rgba(7, 13, 20, 0.76) 65%, rgba(7, 13, 20, 0.88) 100%); }
   }
   @media (max-width: 600px) {
-    section { padding: 56px 0; }
-    .hero { padding: 32px 0 48px; }
+    section { padding: 52px 0; }
+    .wrap { padding: 0 16px; }
+    .nav-inner { padding: 10px 14px; gap: 8px; }
+    .brand { font-size: 15.5px; gap: 7px; }
+    .brand-mark { width: 26px; height: 26px; }
+    .brand-ver { font-size: 10.5px; padding: 1px 6px; }
+    .nav-cta { padding: 7px 11px; font-size: 12.5px; }
+    .mob-hide { display: none; }
+    .hero { padding: 28px 0 44px; }
+    .eyebrow { font-size: 11.5px; padding: 4px 10px; gap: 6px; line-height: 1.45; }
+    .hero h1 { font-size: 28px; line-height: 1.24; }
+    .hero-sub { font-size: 15px; }
+    .hw-banner-body { padding: 20px; }
     .proof-grid, .stage-metrics { grid-template-columns: 1fr; }
   }
 </style>
@@ -453,7 +495,7 @@ function buildLandingHtml(ngspiceData) {
       <a href="#proof">独立复证</a>
     </div>
     <a class="nav-cta" href="https://github.com/ljing831831/DDR-TunePro" target="_blank" rel="noopener">
-      GitHub 开源仓库 ↗
+      GitHub <span class="mob-hide">开源仓库 </span>↗
     </a>
   </div>
 </nav>
@@ -463,8 +505,8 @@ function buildLandingHtml(ngspiceData) {
   <div class="wrap">
     <div class="hero-grid">
       <div>
-        <div class="eyebrow"><span class="eyebrow-dot"></span>#嘉立创EDA AI生态热身赛 · 工具生态赛道 · MIT 开源</div>
-        <h1>等长，<span class="hl">不等于等时。</span><br/>给 DDR 按皮秒绕圆弧。</h1>
+        <div class="eyebrow"><span class="eyebrow-dot"></span><span>#嘉立创EDA AI生态热身赛 · 工具生态 · <span style="white-space:nowrap">MIT 开源</span></span></div>
+        <h1>等长，<span class="hl">不等于等时。</span><br/>给 DDR 按皮秒<span style="white-space:nowrap">绕圆弧。</span></h1>
         <p class="hero-sub">
           两条 2D 平面长度一模一样（<b>45.72 mm</b>）的 LPDDR4 走线，DRC 零报错，信号到达却相差 <b>49.26 ps</b>。DDR-TunePro 直连嘉立创 EDA 专业版 <code>.eprj3</code> 工程，按物理飞行时间自动合成避障 C¹ 圆弧，并经原生重开复验。
         </p>
@@ -676,6 +718,21 @@ function buildLandingHtml(ngspiceData) {
       以下 7 份均为 DDR-TunePro 实际生成的完整离线单文件 HTML 报告（含缩放 PCB 画布、信号动画、眼图扫参、5 工艺角敏感性与全网审计表），直接点击即可在浏览器操作。
     </p>
 
+    <div class="hw-banner">
+      <img class="hw-banner-bg" src="./assets/pcb-3d-concept.jpg" alt="DDR-TunePro 高速 DDR 多层电路板概念 3D 视觉" loading="eager" />
+      <div class="hw-banner-scrim"></div>
+      <div class="hw-banner-body">
+        <div style="font-size:12px;font-weight:700;letter-spacing:0.08em;color:#5ee6d2;margin-bottom:6px">REAL .EPCB2 GEOMETRY PARSING</div>
+        <div style="font-size:24px;font-weight:800;line-height:1.25">4 套原生基准 + 3 块真实开源高速板，全部可在线交互</div>
+        <div class="hw-banner-stats">
+          <div><div class="hw-stat-v">19,487</div><div class="hw-stat-k">单板最高实测走线数 (ButterStick 8L)</div></div>
+          <div><div class="hw-stat-v">140 网</div><div class="hw-stat-k">第三方开源板盲测提取 · 0 断路</div></div>
+          <div><div class="hw-stat-v">2.96×10⁻⁸</div><div class="hw-stat-k">相对 KiCad 长度最大差 (mm)</div></div>
+        </div>
+      </div>
+      <div class="hw-banner-note">概念 3D 渲染视觉 · 下方 7 份均为真实解析交互报告</div>
+    </div>
+
     <div class="board-group-title">一、4 套原生 <code>.eprj3</code> 基准工程（本机嘉立创 EDA 无头重开 4/4 DRC=0）</div>
     <div class="boards-grid">
       <a class="board-card" href="./reports/case3.html" target="_blank" rel="noopener">
@@ -792,8 +849,9 @@ function buildLandingHtml(ngspiceData) {
 cd DDR-TunePro
 node tools/demo.mjs
 
-# 对单个工程生成修改后的独立副本（原工程 100% 不变）：
-node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./output/case3-review</pre>
+# 对单个工程生成独立优化副本（原工程 100% 不变）：
+node bin/ddr-tunepro.mjs tune \\
+  examples/case3_lpddr4_crosslayer_trap --out ./out/case3</pre>
       </div>
 
       <div class="code-panel">
@@ -1388,13 +1446,22 @@ node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./outp
       fctx.fillText(name, 52, y - 7);
 
       if (isHi) {
-        fctx.fillStyle = 'rgba(248, 113, 113, 0.16)';
+        const bx = 152, by = y - 16, bw = 216, bh = 32;
+        fctx.save();
+        fctx.fillStyle = '#1c0d13';
         fctx.strokeStyle = '#f87171';
         fctx.lineWidth = 2;
-        fctx.fillRect(160, y - 16, 180, 32);
-        fctx.strokeRect(160, y - 16, 180, 32);
+        fctx.beginPath();
+        if (typeof fctx.roundRect === 'function') fctx.roundRect(bx, by, bw, bh, 8);
+        else fctx.rect(bx, by, bw, bh);
+        fctx.fill();
+        fctx.stroke();
         fctx.fillStyle = '#fecaca';
-        fctx.fillText('碰撞拦截 · 需外推 ≥ 35 mil', 174, y + 4);
+        fctx.font = '700 12.5px "Inter", "Noto Sans SC", sans-serif';
+        fctx.textAlign = 'center';
+        fctx.textBaseline = 'middle';
+        fctx.fillText('碰撞拦截 · 需外推 ≥ 35 mil', bx + bw / 2, y + 0.5);
+        fctx.restore();
       }
     });
 
@@ -1439,8 +1506,15 @@ function main() {
   ensureReportsExist();
 
   const reportsDir = path.join(outDir, 'reports');
+  const assetsDir = path.join(outDir, 'assets');
   fs.mkdirSync(reportsDir, { recursive: true });
+  fs.mkdirSync(assetsDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, '.nojekyll'), '', 'utf8');
+
+  const pcbHeroSrc = path.join(REPO_ROOT, 'docs/assets/pcb-3d-concept.jpg');
+  if (fs.existsSync(pcbHeroSrc)) {
+    fs.copyFileSync(pcbHeroSrc, path.join(assetsDir, 'pcb-3d-concept.jpg'));
+  }
 
   const ngPath = path.join(REPO_ROOT, 'docs/validation/ngspice-crosscheck.json');
   const ngData = fs.existsSync(ngPath) ? JSON.parse(fs.readFileSync(ngPath, 'utf8')) : null;
