@@ -1,0 +1,81 @@
+name: DDR-TunePro CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  cross-platform-matrix:
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [20, 22, 24]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Verify repository competition contract
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const readme = fs.readFileSync('README.md', 'utf8');
+            if (!readme.includes('#嘉立创EDA AI生态热身赛')) throw new Error('README.md missing competition hashtag');
+            if (!fs.existsSync('ACCEPTANCE.md')) throw new Error('ACCEPTANCE.md missing');
+            if (!fs.existsSync('LICENSE')) throw new Error('LICENSE missing');
+            console.log('Contract check passed.');
+          "
+
+      - name: Environment self-check (doctor)
+        run: node bin/ddr-tunepro.mjs doctor
+
+      - name: Run full offline automated test suite (0 third-party npm packages)
+        run: npm run test:all
+
+      - name: Verify one-command demo launcher (--check)
+        run: node tools/demo.mjs --check --refresh
+
+      - name: Verify single-project tune workflow (isolated output dir)
+        run: node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./output/ci-case3-review
+
+      - name: Verify multi-model MCP benchmark harness (--mock offline protocol)
+        run: node tools/model-benchmark.mjs --mock
+
+  ubuntu-live-ngspice:
+    name: Ubuntu Live ngspice Transient Cross-Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install native ngspice
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ngspice
+          ngspice --version
+
+      - name: Run complete test suite with live ngspice (zero skips)
+        env:
+          NGSPICE_PATH: /usr/bin/ngspice
+        run: npm run test:all
+
+      - name: Re-run live 7-channel + 6-point termination sweep cross-check
+        env:
+          NGSPICE_PATH: /usr/bin/ngspice
+        run: npm run validate:ngspice
