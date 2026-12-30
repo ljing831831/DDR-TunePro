@@ -480,9 +480,19 @@ test('Tracked Workbench Server (src/workbench/server.mjs): 3-pillar shell, real 
     const rejBadDirBody = await rejBadDir.json();
     assert.equal(/[A-Za-z]:\\|ENOENT/i.test(rejBadDirBody.error), false);
 
-    // Chinese path with spaces must analyze cleanly
+    // Chinese path with spaces must analyze cleanly (use explicit copy helper to avoid Node 22 Windows fs.cpSync non-ASCII quirks)
     const cnDir = fs.mkdtempSync(path.join(os.tmpdir(), 'DDR测试 含空格路径_'));
-    fs.cpSync(path.join(REPO_ROOT, 'examples/case3_lpddr4_crosslayer_trap'), cnDir, { recursive: true });
+    const copyTreeSync = (src, dst) => {
+      fs.mkdirSync(dst, { recursive: true });
+      for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+        const s = path.join(src, ent.name);
+        const d = path.join(dst, ent.name);
+        if (ent.isDirectory()) copyTreeSync(s, d);
+        else fs.copyFileSync(s, d);
+      }
+    };
+    copyTreeSync(path.join(REPO_ROOT, 'examples/case3_lpddr4_crosslayer_trap'), cnDir);
+    assert.ok(fs.existsSync(path.join(cnDir, 'pcb', 'PCB1.epcb2')), 'Copied Chinese/space dir must contain pcb/PCB1.epcb2');
     try {
       const cnRes = await fetch(`${base}/api/analyze-local`, {
         method: 'POST',

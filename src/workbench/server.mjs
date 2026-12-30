@@ -91,14 +91,14 @@ const EXTERNAL_BOARD_DEFS = [
 function sanitizeUserErrorMessage(err) {
   const raw = String(err?.message || err || '').trim();
   if (!raw) return '分析失败，请检查输入工程文件后重试。';
-  if (/ddrtune_upload_|AppData[\\/]|\\Temp\\|\/tmp\//i.test(raw) || /No PCB DOCHEAD/i.test(raw)) {
-    return '文件格式无效：未在所选文件中检测到有效的嘉立创 EDA PCB 数据。请粘贴完整工程目录，或选择 pcb 文件夹中的 .epcb2 文件。';
-  }
   if (/Could not locate any \.epcb2/i.test(raw)) {
     return '该目录或文件中未找到 .epcb2 单板文件。请粘贴完整工程目录，或选择 pcb 文件夹中的 .epcb2 文件。';
   }
   if (/ENOENT|no such file or directory/i.test(raw)) {
     return '指定的本地路径不存在，请检查目录或文件路径是否正确。';
+  }
+  if (/ddrtune_upload_|AppData[\\/]|\\Temp\\|\/tmp\//i.test(raw) || /No PCB DOCHEAD/i.test(raw)) {
+    return '文件格式无效：未在所选文件中检测到有效的嘉立创 EDA PCB 数据。请粘贴完整工程目录，或选择 pcb 文件夹中的 .epcb2 文件。';
   }
   if (/EISDIR/i.test(raw)) {
     return '所选路径为目录，请确保目录内包含 pcb/*.epcb2 文件。';

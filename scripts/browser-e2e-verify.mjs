@@ -975,8 +975,17 @@ async function run() {
     apiTests.wrongExtReject = await postJson('/api/analyze-upload', { fileName: 'notes.txt', content: 'hello', profile: 'auto' });
     apiTests.invalidDirReject = await postJson('/api/analyze-local', { projectPath: 'examples/does_not_exist_dir_xyz', profile: 'auto' });
     // Chinese path with spaces test in OS temp dir
-    const cnSpaceDir = path.join(os.tmpdir(), `DDR测试 含空格目录_${Date.now()}`);
-    fs.cpSync(path.join(REPO_ROOT, 'examples/case3_lpddr4_crosslayer_trap'), cnSpaceDir, { recursive: true });
+    const cnSpaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'DDR测试 含空格目录_'));
+    const copyTree = (src, dst) => {
+      fs.mkdirSync(dst, { recursive: true });
+      for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+        const s = path.join(src, ent.name);
+        const d = path.join(dst, ent.name);
+        if (ent.isDirectory()) copyTree(s, d);
+        else fs.copyFileSync(s, d);
+      }
+    };
+    copyTree(path.join(REPO_ROOT, 'examples/case3_lpddr4_crosslayer_trap'), cnSpaceDir);
     try {
       apiTests.chineseSpaceDir = await postJson('/api/analyze-local', { projectPath: cnSpaceDir, profile: 'auto' });
     } finally {
