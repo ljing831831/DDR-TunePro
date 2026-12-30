@@ -1,6 +1,8 @@
 node_modules/
 output/
-tools/
+tools/*
+!tools/demo.mjs
+!tools/model-benchmark.mjs
 tmp/
 .DS_Store
 Thumbs.db

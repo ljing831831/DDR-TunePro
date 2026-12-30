@@ -11,9 +11,12 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test test/physics.test.mjs test/geometry.test.mjs test/validation-cross-check.test.mjs test/safety-and-robustness.test.mjs test/report-and-workbench.test.mjs test/external-orangecrab.test.mjs test/ngspice-crosscheck.test.mjs",
+    "demo": "node tools/demo.mjs",
+    "test": "node --test test/physics.test.mjs test/geometry.test.mjs test/validation-cross-check.test.mjs test/safety-and-robustness.test.mjs test/report-and-workbench.test.mjs test/external-orangecrab.test.mjs test/ngspice-crosscheck.test.mjs test/model-benchmark.test.mjs",
     "test:e2e": "node --test test/mcp.test.mjs test/e2e-benchmarks.test.mjs",
-    "test:all": "node --test test/physics.test.mjs test/geometry.test.mjs test/validation-cross-check.test.mjs test/safety-and-robustness.test.mjs test/report-and-workbench.test.mjs test/external-orangecrab.test.mjs test/ngspice-crosscheck.test.mjs test/mcp.test.mjs test/e2e-benchmarks.test.mjs",
+    "test:models": "node --test test/model-benchmark.test.mjs",
+    "test:all": "node --test test/physics.test.mjs test/geometry.test.mjs test/validation-cross-check.test.mjs test/safety-and-robustness.test.mjs test/report-and-workbench.test.mjs test/external-orangecrab.test.mjs test/ngspice-crosscheck.test.mjs test/model-benchmark.test.mjs test/mcp.test.mjs test/e2e-benchmarks.test.mjs",
+    "benchmark:models": "node tools/model-benchmark.mjs",
     "validate:ngspice": "node scripts/run-ngspice-crosscheck.mjs",
     "benchmarks:generate": "node src/benchmarks/generate-benchmarks.mjs",
     "benchmarks:run": "node bin/ddr-tunepro.mjs benchmark --all",
