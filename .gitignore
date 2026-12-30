@@ -4,6 +4,10 @@ dist-pages/
 tools/*
 !tools/demo.mjs
 !tools/model-benchmark.mjs
+!tools/case1.mjs
+!tools/case2.mjs
+!tools/case3.mjs
+!tools/case4.mjs
 tmp/
 .DS_Store
 Thumbs.db
