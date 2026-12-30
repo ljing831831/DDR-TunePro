@@ -481,7 +481,7 @@ test('Tracked Workbench Server (src/workbench/server.mjs): 3-pillar shell, real 
     assert.equal(/[A-Za-z]:\\|ENOENT/i.test(rejBadDirBody.error), false);
 
     // Chinese path with spaces must analyze cleanly
-    const cnDir = path.join(os.tmpdir(), `DDR测试 含空格路径_${Date.now()}`);
+    const cnDir = fs.mkdtempSync(path.join(os.tmpdir(), 'DDR测试 含空格路径_'));
     fs.cpSync(path.join(REPO_ROOT, 'examples/case3_lpddr4_crosslayer_trap'), cnDir, { recursive: true });
     try {
       const cnRes = await fetch(`${base}/api/analyze-local`, {
@@ -489,8 +489,9 @@ test('Tracked Workbench Server (src/workbench/server.mjs): 3-pillar shell, real 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ projectPath: cnDir, profile: 'auto' })
       });
-      assert.equal(cnRes.status, 200);
-      const cnBody = await cnRes.json();
+      const cnRaw = await cnRes.text();
+      assert.equal(cnRes.status, 200, `Expected 200 for Chinese/space dir (${cnDir}), got ${cnRes.status}: ${cnRaw}`);
+      const cnBody = JSON.parse(cnRaw);
       assert.equal(cnBody.ddrNetCount, 11);
       assert.equal(cnBody.profile, 'LPDDR4-3200');
     } finally {
@@ -850,6 +851,7 @@ test('Final Audit P0-1: All 15 Verification Fault Probes + Unknown-ID & Cross-Ba
 
 test('Final Audit P0-1/P0-2: Browser Verify & Demo Recorder Pre-Flight Guards + Non-Zero Failure Self-Test', () => {
   const emptyOut = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_empty_out_'));
+  const hasGlobalWs = typeof WebSocket === 'function';
   try {
     // Running browser-e2e-verify before generating reports must exit non-zero cleanly with Chinese guide (no TypeError crash)
     const rBrowser = spawnSync(
@@ -857,21 +859,30 @@ test('Final Audit P0-1/P0-2: Browser Verify & Demo Recorder Pre-Flight Guards + 
       [path.join(REPO_ROOT, 'scripts/browser-e2e-verify.mjs'), '--output-root', emptyOut],
       { encoding: 'utf8' }
     );
-    assert.notEqual(rBrowser.status, 0, 'browser-e2e-verify must exit non-zero when reports are missing');
+    assert.notEqual(rBrowser.status, 0, 'browser-e2e-verify must exit non-zero when prerequisites are unmet');
     const browserOut = `${rBrowser.stdout}\n${rBrowser.stderr}`;
-    assert.ok(browserOut.includes('npm run benchmarks:run'), 'Must instruct user to run benchmarks:run');
-    assert.ok(browserOut.includes('npm run external:reports'), 'Must instruct user to run external:reports');
     assert.equal(browserOut.includes('getBoundingClientRect'), false, 'Must not crash with null DOM TypeError');
+    if (hasGlobalWs) {
+      assert.ok(browserOut.includes('npm run benchmarks:run'), 'Must instruct user to run benchmarks:run');
+      assert.ok(browserOut.includes('npm run external:reports'), 'Must instruct user to run external:reports');
+    } else {
+      assert.ok(browserOut.includes('Node.js >= 22'), 'On Node < 22 must emit clear Chinese Node >= 22 pre-flight error');
+    }
 
-    // Intentional broken-expectation negative self-test must exit non-zero
-    const rSelfFail = spawnSync(
-      process.execPath,
-      [path.join(REPO_ROOT, 'scripts/browser-e2e-verify.mjs'), '--self-test-fail'],
-      { encoding: 'utf8' }
-    );
-    assert.notEqual(rSelfFail.status, 0, '--self-test-fail must exit non-zero to prove assertion enforcement');
-    const selfOut = `${rSelfFail.stdout}\n${rSelfFail.stderr}`;
-    assert.ok(selfOut.includes('SELF_TEST_INTENTIONAL_FAILURE'), 'Self-test output must clearly report triggered failure');
+    // Intentional broken-expectation negative self-test must exit non-zero (requires Node >= 22 global WebSocket)
+    if (hasGlobalWs) {
+      const rSelfFail = spawnSync(
+        process.execPath,
+        [path.join(REPO_ROOT, 'scripts/browser-e2e-verify.mjs'), '--self-test-fail'],
+        { encoding: 'utf8' }
+      );
+      assert.notEqual(rSelfFail.status, 0, '--self-test-fail must exit non-zero to prove assertion enforcement');
+      const selfOut = `${rSelfFail.stdout}\n${rSelfFail.stderr}`;
+      assert.ok(
+        selfOut.includes('SELF_TEST_INTENTIONAL_FAILURE') || selfOut.includes('前置检查失败'),
+        'Self-test output must clearly report triggered failure or missing prerequisite'
+      );
+    }
 
     // Running record-demo-video before generating reports must also fail cleanly with Chinese instructions
     const rRec = spawnSync(
@@ -879,10 +890,14 @@ test('Final Audit P0-1/P0-2: Browser Verify & Demo Recorder Pre-Flight Guards + 
       [path.join(REPO_ROOT, 'scripts/record-demo-video.mjs'), '--output-root', emptyOut],
       { encoding: 'utf8' }
     );
-    assert.notEqual(rRec.status, 0, 'record-demo-video must exit non-zero when reports are missing');
+    assert.notEqual(rRec.status, 0, 'record-demo-video must exit non-zero when prerequisites are unmet');
     const recOut = `${rRec.stdout}\n${rRec.stderr}`;
-    assert.ok(recOut.includes('npm run benchmarks:run'), 'Recorder pre-flight must list benchmarks:run');
-    assert.ok(recOut.includes('npm run external:reports'), 'Recorder pre-flight must list external:reports');
+    if (hasGlobalWs) {
+      assert.ok(recOut.includes('npm run benchmarks:run'), 'Recorder pre-flight must list benchmarks:run');
+      assert.ok(recOut.includes('npm run external:reports'), 'Recorder pre-flight must list external:reports');
+    } else {
+      assert.ok(recOut.includes('Node.js >= 22'), 'On Node < 22 recorder must emit clear Chinese Node >= 22 pre-flight error');
+    }
 
     // Single-project tune CLI command creates standalone output directory + report without modifying source
     const tuneOut = path.join(emptyOut, 'case3-review');

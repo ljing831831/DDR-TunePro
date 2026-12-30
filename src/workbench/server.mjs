@@ -2307,12 +2307,15 @@ export function createWorkbenchServer({
       return;
     }
     if (cleanUrl === '/api/analyze-local' && req.method === 'POST') {
-      let body = '';
+      const chunks = [];
+      let totalBytes = 0;
       req.on('data', (chunk) => {
-        body += chunk;
-        if (body.length > 32768) req.destroy();
+        chunks.push(chunk);
+        totalBytes += chunk.length;
+        if (totalBytes > 32768) req.destroy();
       });
       req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
         try {
           const parsed = JSON.parse(body || '{}');
           let rawPath = String(parsed.projectPath || '').trim();
@@ -2349,12 +2352,15 @@ export function createWorkbenchServer({
       return;
     }
     if (cleanUrl === '/api/analyze-upload' && req.method === 'POST') {
-      let body = '';
+      const chunks = [];
+      let totalBytes = 0;
       req.on('data', (chunk) => {
-        body += chunk;
-        if (body.length > 25 * 1024 * 1024) req.destroy();
+        chunks.push(chunk);
+        totalBytes += chunk.length;
+        if (totalBytes > 25 * 1024 * 1024) req.destroy();
       });
       req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
         let tmpDir = null;
         try {
           const parsed = JSON.parse(body || '{}');
