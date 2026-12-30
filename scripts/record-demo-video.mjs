@@ -57,6 +57,9 @@ function parseArgs(argv) {
     runLiveEdaClip: true,
     requireNativePass: false,
     previewDir: null,
+    narrate: false,
+    voice: 'Kangkang',
+    srtOut: null,
     port: 18781,
     fps: 20
   };
@@ -72,6 +75,9 @@ function parseArgs(argv) {
     else if (a === '--run-live-eda-clip') out.runLiveEdaClip = true;
     else if (a === '--require-native-pass') out.requireNativePass = true;
     else if (a === '--preview-dir' && argv[i + 1]) out.previewDir = path.resolve(argv[++i]);
+    else if (a === '--narrate') out.narrate = true;
+    else if (a === '--voice' && argv[i + 1]) out.voice = argv[++i];
+    else if (a === '--srt-out' && argv[i + 1]) out.srtOut = path.resolve(argv[++i]);
     else if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]) || 18781;
     else if (a === '--fps' && argv[i + 1]) out.fps = Number(argv[++i]) || 20;
   }
@@ -133,6 +139,115 @@ function detectMp4VideoCodec(filePath) {
     if (buf.includes(Buffer.from(fourcc, 'ascii'))) return fourcc;
   }
   return 'unknown';
+}
+
+function detectMp4AudioCodec(filePath) {
+  const buf = fs.readFileSync(filePath);
+  for (const fourcc of ['mp4a', 'Opus', 'opus', 'aac ']) {
+    if (buf.includes(Buffer.from(fourcc, 'ascii'))) return fourcc.trim();
+  }
+  return 'none';
+}
+
+function readWavDurationSec(buf) {
+  if (!buf || buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF') return 0;
+  const byteRate = buf.readUInt32LE(28);
+  let pos = 12;
+  let dataSize = 0;
+  while (pos + 8 <= buf.length) {
+    const id = buf.toString('ascii', pos, pos + 4);
+    const sz = buf.readUInt32LE(pos + 4);
+    if (id === 'data') {
+      dataSize = sz;
+      break;
+    }
+    pos += 8 + sz + (sz % 2);
+  }
+  return byteRate > 0 && dataSize > 0 ? dataSize / byteRate : 0;
+}
+
+function synthesizeNarrationClips(texts, voiceName = 'Kangkang') {
+  if (process.platform !== 'win32') {
+    throw new Error('--narrate WinRT TTS synthesis is supported on Windows hosts.');
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ddrtune_tts_'));
+  try {
+    const manifestPath = path.join(tmpDir, 'lines.json');
+    fs.writeFileSync(manifestPath, JSON.stringify(texts, null, 2), 'utf8');
+    const psScriptPath = path.join(tmpDir, 'gen_tts.ps1');
+    const psCode = `
+param([string]$ManifestPath, [string]$OutDir, [string]$VoiceQuery)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.DataReader, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1'
+})[0]
+function Await-WinRT($op, $resultType) {
+  $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+  $task.Wait()
+  return $task.Result
+}
+
+$synth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
+$voice = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.DisplayName -match $VoiceQuery } | Select-Object -First 1
+if (-not $voice) {
+  $voice = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Language -like 'zh*' } | Select-Object -First 1
+}
+if (-not $voice) { throw 'No Chinese WinRT voice installed' }
+$synth.Voice = $voice
+
+$items = Get-Content -Path $ManifestPath -Encoding UTF8 -Raw | ConvertFrom-Json
+for ($i = 0; $i -lt $items.Count; $i++) {
+  $t = [System.Security.SecurityElement]::Escape([string]$items[$i])
+  $ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'><prosody rate='+28%'>$t</prosody></speak>"
+  $stream = Await-WinRT ($synth.SynthesizeSsmlToStreamAsync($ssml)) ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream])
+  $size = [uint32]$stream.Size
+  $reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
+  $null = Await-WinRT ($reader.LoadAsync($size)) ([uint32])
+  $bytes = New-Object byte[] $size
+  $reader.ReadBytes($bytes)
+  [System.IO.File]::WriteAllBytes((Join-Path $OutDir ("clip_$i.wav")), $bytes)
+}
+Write-Output ("VOICE=" + $voice.DisplayName)
+`;
+    fs.writeFileSync(psScriptPath, psCode, 'utf8');
+    const res = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', psScriptPath, '-ManifestPath', manifestPath, '-OutDir', tmpDir, '-VoiceQuery', voiceName],
+      { encoding: 'utf8', timeout: 120000 }
+    );
+    if (res.status !== 0) {
+      throw new Error(`WinRT TTS synthesis failed: ${res.stderr || res.stdout}`);
+    }
+    const voiceLine = (res.stdout || '').match(/VOICE=(.+)/)?.[1]?.trim() || voiceName;
+    const buffers = texts.map((_, i) => {
+      const buf = fs.readFileSync(path.join(tmpDir, `clip_${i}.wav`));
+      return { buf, durationSec: readWavDurationSec(buf) };
+    });
+    return { voice: voiceLine, clips: buffers };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function formatSrtTime(ms) {
+  const clamped = Math.max(0, Math.round(ms));
+  const hh = String(Math.floor(clamped / 3600000)).padStart(2, '0');
+  const mm = String(Math.floor((clamped % 3600000) / 60000)).padStart(2, '0');
+  const ss = String(Math.floor((clamped % 60000) / 1000)).padStart(2, '0');
+  const mmm = String(clamped % 1000).padStart(3, '0');
+  return `${hh}:${mm}:${ss},${mmm}`;
+}
+
+function writeSrtFile(srtPath, cues) {
+  fs.mkdirSync(path.dirname(srtPath), { recursive: true });
+  const body = cues
+    .map((c, idx) => `${idx + 1}\n${formatSrtTime(c.startMs)} --> ${formatSrtTime(c.endMs)}\n${c.text}\n`)
+    .join('\n');
+  fs.writeFileSync(srtPath, body, 'utf8');
 }
 
 function findChrome() {
@@ -362,7 +477,8 @@ class CdpSession {
     const res = await this.send('Runtime.evaluate', {
       expression,
       awaitPromise: true,
-      returnByValue: true
+      returnByValue: true,
+      userGesture: true
     });
     if (res.exceptionDetails) {
       throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text);
@@ -399,6 +515,7 @@ async function launchChrome() {
     exe,
     [
       '--headless=new',
+      '--autoplay-policy=no-user-gesture-required',
       '--remote-debugging-port=0',
       '--no-first-run',
       '--no-default-browser-check',
@@ -447,7 +564,7 @@ async function launchChrome() {
   };
 }
 
-function buildEncoderPageHtml(timeline, width, height, fps) {
+function buildEncoderPageHtml(timeline, width, height, fps, { hasAudio = false, audioCount = 0 } = {}) {
   const safeTimeline = JSON.stringify(timeline).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="zh-CN">
@@ -457,9 +574,12 @@ function buildEncoderPageHtml(timeline, width, height, fps) {
 <script>
 const W = ${width}, H = ${height}, FPS = ${fps};
 const TIMELINE = ${safeTimeline};
+const HAS_AUDIO = ${hasAudio ? 'true' : 'false'};
+const AUDIO_COUNT = ${audioCount};
 const canvas = document.getElementById('c');
 const ctx = canvas.getContext('2d');
 const imgCache = new Map();
+const audioCache = new Map();
 
 function loadImage(idx) {
   if (idx == null) return Promise.resolve(null);
@@ -710,10 +830,15 @@ function drawOverlay(chapter, subtitle, progressFrac) {
     ctx.restore();
   }
 
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
-  ctx.fillRect(0, H - 4, W, 4);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+  ctx.fillRect(0, H - 5, W, 5);
   ctx.fillStyle = '#5ee6d2';
-  ctx.fillRect(0, H - 4, Math.round(W * Math.max(0, Math.min(1, progressFrac))), 4);
+  ctx.fillRect(0, H - 5, Math.round(W * Math.max(0, Math.min(1, progressFrac))), 5);
+  // Subtle 6-chapter ticks on the progress bar
+  ctx.fillStyle = 'rgba(10, 20, 32, 0.72)';
+  for (let t = 1; t < 6; t++) {
+    ctx.fillRect(Math.round((W * t) / 6), H - 5, 2, 5);
+  }
 }
 
 window.runEncode = async () => {
@@ -722,27 +847,70 @@ window.runEncode = async () => {
     await Promise.all(needed.slice(i, i + 8).map((idx) => loadImage(idx)));
   }
 
-  const rawCandidates = [
-    'video/mp4;codecs=avc1.640028',
-    'video/mp4;codecs=avc1.42E01E',
-    'video/mp4',
-    'video/mp4;codecs=vp9'
-  ].filter((m) => MediaRecorder.isTypeSupported(m));
+  let audioCtx = null;
+  if (HAS_AUDIO && AUDIO_COUNT > 0) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') {
+      await Promise.race([audioCtx.resume(), new Promise((r) => setTimeout(r, 2000))]);
+    }
+    for (let i = 0; i < AUDIO_COUNT; i++) {
+      const resp = await fetch('/audio/' + i + '.wav');
+      if (!resp.ok) throw new Error('Failed to fetch audio clip ' + i);
+      const ab = await resp.arrayBuffer();
+      const decoded = await audioCtx.decodeAudioData(ab);
+      audioCache.set(i, decoded);
+    }
+  }
 
-  // 300ms probe per candidate so we never waste a full pass on a 0-byte codec profile
+  const rawCandidates = (HAS_AUDIO
+    ? [
+        'video/mp4;codecs=avc1.640028,mp4a.40.2',
+        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+        'video/mp4;codecs=avc1,mp4a.40.2',
+        'video/mp4'
+      ]
+    : [
+        'video/mp4;codecs=avc1.640028',
+        'video/mp4;codecs=avc1.42E01E',
+        'video/mp4',
+        'video/mp4;codecs=vp9'
+      ]
+  ).filter((m) => MediaRecorder.isTypeSupported(m));
+
+  const buildCombinedStream = () => {
+    const vStream = canvas.captureStream(FPS);
+    if (!audioCtx) return { stream: vStream, dest: null, keepalive: null };
+    const dest = audioCtx.createMediaStreamDestination();
+    // Near-silent keepalive oscillator keeps the AAC audio clock continuous between narration clips
+    const osc = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    g.gain.value = 0.00001;
+    osc.connect(g);
+    g.connect(dest);
+    osc.start();
+    const combined = new MediaStream([...vStream.getVideoTracks(), ...dest.stream.getAudioTracks()]);
+    return { stream: combined, dest, keepalive: osc };
+  };
+
+  // 320ms probe per candidate so we never waste a full pass on a 0-byte codec profile
   const candidates = [];
   if (TIMELINE[0].card) drawTitleCard(TIMELINE[0].card);
   for (const m of rawCandidates) {
     try {
-      const pStream = canvas.captureStream(FPS);
+      const built = buildCombinedStream();
       const pChunks = [];
-      const pRec = new MediaRecorder(pStream, { mimeType: m, videoBitsPerSecond: 2000000 });
+      const pRec = new MediaRecorder(built.stream, {
+        mimeType: m,
+        videoBitsPerSecond: 2000000,
+        ...(HAS_AUDIO ? { audioBitsPerSecond: 128000 } : {})
+      });
       pRec.ondataavailable = (e) => { if (e.data && e.data.size > 0) pChunks.push(e.data); };
       const pStop = new Promise((r) => { pRec.onstop = r; });
       pRec.start(150);
-      await new Promise((r) => setTimeout(r, 320));
+      await new Promise((r) => setTimeout(r, 340));
       pRec.stop();
       await pStop;
+      if (built.keepalive) { try { built.keepalive.stop(); } catch {} }
       const pSize = pChunks.reduce((s, c) => s + c.size, 0);
       if (pSize > 500) {
         candidates.push(m);
@@ -757,9 +925,13 @@ window.runEncode = async () => {
   let finalMime = '';
 
   for (const mime of candidates) {
-    const stream = canvas.captureStream(FPS);
+    const built = buildCombinedStream();
     const chunks = [];
-    const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4200000 });
+    const rec = new MediaRecorder(built.stream, {
+      mimeType: mime,
+      videoBitsPerSecond: 4200000,
+      ...(HAS_AUDIO ? { audioBitsPerSecond: 128000 } : {})
+    });
     rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
     const stopped = new Promise((resolve) => { rec.onstop = resolve; });
 
@@ -777,6 +949,13 @@ window.runEncode = async () => {
       const segEndMs = elapsedMs + item.durationMs;
       const curImg = item.frameIdx != null ? imgCache.get(item.frameIdx) : null;
       const fadeMs = item.fadeMs || 0;
+
+      if (audioCtx && built.dest && item.audioIdx != null && audioCache.has(item.audioIdx)) {
+        const src = audioCtx.createBufferSource();
+        src.buffer = audioCache.get(item.audioIdx);
+        src.connect(built.dest);
+        src.start(audioCtx.currentTime + 0.04);
+      }
 
       while (true) {
         const nowElapsed = performance.now() - startWall;
@@ -816,9 +995,10 @@ window.runEncode = async () => {
       elapsedMs = segEndMs;
     }
 
-    await new Promise((r) => setTimeout(r, 350));
+    await new Promise((r) => setTimeout(r, 400));
     rec.stop();
     await stopped;
+    if (built.keepalive) { try { built.keepalive.stop(); } catch {} }
 
     const blob = new Blob(chunks, { type: rec.mimeType || mime });
     if (blob.size > 50000) {
@@ -871,14 +1051,14 @@ async function main() {
 
   const frames = [];
   const timeline = [];
-  const chapterMarks = {};
-  const currentSec = () => +(timeline.reduce((s, x) => s + x.durationMs, 0) / 1000).toFixed(2);
-  const snap = async (cdp, durationMs, chapter, subtitle, fadeMs = 0) => {
+  const markIndices = {};
+  const snap = async (cdp, durationMs, chapter, subtitle, fadeMs = 0, extra = {}) => {
     const buf = await cdp.captureJpeg(92);
     const frameIdx = frames.length;
     frames.push(buf);
-    timeline.push({ frameIdx, durationMs, chapter, subtitle, fadeMs });
-    return frameIdx;
+    const idx = timeline.length;
+    timeline.push({ frameIdx, durationMs, chapter, subtitle, fadeMs, ...extra });
+    return idx;
   };
 
   let chrome;
@@ -890,14 +1070,16 @@ async function main() {
     await cdp.setViewport(W, H);
 
     // =========================================================================
-    // CHAPTER 0: OPENING TITLE CARD (5.5 s — Clean Problem + Two Equal Lines)
+    // CHAPTER 0: OPENING TITLE CARD (Story Hook + Two Equal Lines)
     // =========================================================================
-    chapterMarks.opening = currentSec() + 2;
+    markIndices.opening = timeline.length;
     timeline.push({
-      durationMs: 5500,
+      durationMs: 6500,
       fadeMs: 400,
       chapter: '',
       subtitle: '',
+      narration:
+        '在嘉立创 EDA 里把两条 LPDDR4 数据线拉到完全等长，都是 45.72 毫米，DRC 零报错，差点就直接发去打板了。结果一算物理飞行时间，信号到达时间竟然差了 49.26 皮秒。',
       card: {
         badge: '#嘉立创EDA AI生态热身赛 · 工具生态赛道',
         title: '同样长的两条线，信号为什么晚到 49.26 ps？',
@@ -905,22 +1087,28 @@ async function main() {
         subtitle: 'DDR-TunePro v1.2.1 · 嘉立创 EDA 专业版 DDR 时延分析与调优工具',
         twoLinesDiagram: true,
         lines: [],
-        footer: '说明：基于真实工作台操作的分段演示（含 Case 3 原生复验结果回放，无音轨）'
+        footer: opts.narrate
+          ? '说明：基于真实工作台操作的分段有声演示（含 Case 3 原生复验结果回放，WinRT 语音解说）'
+          : '说明：基于真实工作台操作的分段演示（含 Case 3 原生复验结果回放，无音轨）'
       }
     });
 
     // =========================================================================
-    // CHAPTER 1: INTERACTIVE DEMO — CASE 3 (19.0 s)
+    // CHAPTER 1: INTERACTIVE DEMO — CASE 3
     // =========================================================================
     console.log('[1/6] Capturing Chapter 1: Interactive Demo & Signal Propagation...');
-    chapterMarks.case3 = currentSec() + 2;
+    markIndices.case3 = timeline.length;
     await cdp.goto(baseUrl, 900);
     await snap(
       cdp,
       3600,
       '01 / 06 · 核心问题演示',
       '同样长的两条线，信号为什么晚到 49.26 ps？DQ0 与 DM0 平面长度均为 45.72 mm，模型计算的飞行时间差为 49.26 ps',
-      350
+      350,
+      {
+        narration:
+          '原因很简单：外层微带线和内层带状线的电磁波相速度不同，再加上过孔的垂直延时，传统按毫米拉等长根本看不出这个陷阱。'
+      }
     );
 
     const animSteps = [
@@ -942,17 +1130,27 @@ async function main() {
           : i < 34
             ? '270.82 ps 时刻：优化前 DQ0 已先到达，跨层带状线 DM0 的模型飞行时间仍落后 49.26 ps'
             : '320.08 ps：经圆弧补偿后，优化后两路信号的计算飞行时间差降至 0.00 ps（符合 10 ps 限值）';
-      await snap(cdp, 150, '01 / 06 · 核心问题演示', sub, 0);
+      const extra =
+        i === 0
+          ? {
+              narration:
+                '看这组实测动画：左侧优化前，外层 DQ0 在 270.82 皮秒已经抵达终点，内层 DM0 却还在半路上；右侧由 DDR-TunePro 主动把快线延长 8.32 毫米，两路信号最终在 320.08 皮秒同时到达。',
+              spanFrames: animSteps.length
+            }
+          : {};
+      await snap(cdp, 160, '01 / 06 · 核心问题演示', sub, 0, extra);
     }
 
     await cdp.evalJs(`document.getElementById('btn-demo-basis').click()`);
     await sleep(300);
-    await snap(cdp, 3600, '01 / 06 · 计算依据与口径', '「查看计算依据」分列 2D 平面长度与模型飞行时间，并同步当前批次的嘉立创 EDA 原生复验状态', 250);
+    await snap(cdp, 3600, '01 / 06 · 计算依据与口径', '「查看计算依据」分列 2D 平面长度与模型飞行时间，并同步当前批次的嘉立创 EDA 原生复验状态', 250, {
+      narration: '点开计算依据，二维平面长度、物理飞行时间和原生复验状态全部独立分列，有据可查。'
+    });
     await cdp.evalJs(`document.getElementById('btn-close-basis').click()`);
     await sleep(200);
 
     // =========================================================================
-    // CHAPTER 2: ENGINEERING ANALYSIS — COMPACT PCB VIEW & FLIGHT TIME (13.5 s)
+    // CHAPTER 2: ENGINEERING ANALYSIS — COMPACT PCB VIEW & FLIGHT TIME
     // =========================================================================
     console.log('[2/6] Capturing Chapter 2: Engineering Analysis & PCB Comparison...');
     await cdp.evalJs(`document.getElementById('btn-enter-eng').click()`);
@@ -963,14 +1161,18 @@ async function main() {
       if (sc) { sc.value = '846'; sc.dispatchEvent(new Event('input')); }
     })()`);
     await sleep(250);
-    await snap(cdp, 3800, '02 / 06 · 工程分析工作台', '工程分析页直接聚焦 PCB 并排对比画布，顶栏独立分列时序计算与 EDA 原生复验状态', 300);
+    await snap(cdp, 3800, '02 / 06 · 工程分析工作台', '工程分析页直接聚焦 PCB 并排对比画布，顶栏独立分列时序计算与 EDA 原生复验状态', 300, {
+      narration: '进入工程分析工作台，左右并排直接对照改线前后的 PCB 布线几何。'
+    });
 
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.querySelector('#pcb-view-seg button[data-mode="diff"]')?.click();
     })()`);
     await sleep(300);
-    await snap(cdp, 3200, '02 / 06 · 叠加改线视图', '「叠加对比」标出被替换原直线段（虚线）与新生成的 C¹ 相切圆弧绕线（青色）', 200);
+    await snap(cdp, 3200, '02 / 06 · 叠加改线视图', '「叠加对比」标出被替换原直线段（虚线）与新生成的 C¹ 相切圆弧绕线（青色）', 200, {
+      narration: '切换到叠加对比视图，青色曲线是程序自动生成的避障相切圆弧绕线，所有未修改图元经过双哈希锁定保护。'
+    });
 
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
@@ -984,13 +1186,15 @@ async function main() {
       doc.querySelector('#ft-metric-group button[data-metric="mm"]')?.click();
     })()`);
     await sleep(300);
-    await snap(cdp, 3400, '02 / 06 · 飞行时间 vs 平面长度', '切换至「2D 平面长度」：优化前平面长度差为 0.00 mm，主动延长快线 8.32 mm 后消除时差', 200);
+    await snap(cdp, 3400, '02 / 06 · 飞行时间 vs 平面长度', '切换至「2D 平面长度」：优化前平面长度差为 0.00 mm，主动延长快线 8.32 mm 后消除时差', 200, {
+      narration: '这里可以一键对比飞行时间和二维平面长度，直观验证为什么等长并不等于等时。'
+    });
 
     // =========================================================================
-    // CHAPTER 3: CASE 2 — T-BRANCH EYE & DUAL-SUBPLOT TERMINATION SWEEP (14.5 s)
+    // CHAPTER 3: CASE 2 — T-BRANCH EYE & DUAL-SUBPLOT TERMINATION SWEEP
     // =========================================================================
     console.log('[3/6] Capturing Chapter 3: Case 2 Eye Diagram & Termination Sweep...');
-    chapterMarks.case2 = currentSec() + 2;
+    markIndices.case2 = timeline.length;
     await cdp.evalJs(`document.querySelector('#eng-sidebar .nav-item[data-id="case2"]').click()`);
     await sleep(950);
     await cdp.evalJs(`(() => {
@@ -1003,7 +1207,11 @@ async function main() {
       4400,
       '03 / 06 · 眼图与串联端接权衡',
       '原走线加 22 Ω 后过冲为 5.7%。改线和端接联合优化后降至 0%，眼高下降 21.5%。',
-      300
+      300,
+      {
+        narration:
+          '再看 DDR3 T 型分支案例：程序内置损耗传输线与眼图引擎，统一纵轴对比优化前后，并如实提示消除过冲同时带来的眼高权衡。'
+      }
     );
 
     await cdp.evalJs(`(() => {
@@ -1011,7 +1219,9 @@ async function main() {
       doc.getElementById('sweep-panel')?.scrollIntoView({ block: 'center' });
     })()`);
     await sleep(350);
-    await snap(cdp, 3600, '03 / 06 · 端接扫参双子图', '上下双子图分离过冲与综合评分刻度，并注明扫参基于原始走线（22 Ω 过冲 5.7%）', 200);
+    await snap(cdp, 3600, '03 / 06 · 端接扫参双子图', '上下双子图分离过冲与综合评分刻度，并注明扫参基于原始走线（22 Ω 过冲 5.7%）', 200, {
+      narration: '从 0 欧姆到 47 欧姆逐档扫参，既给出推荐阻值 22 欧姆，也自动把原理图里的串联电阻同步改好。'
+    });
 
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
@@ -1035,19 +1245,23 @@ async function main() {
     await snap(cdp, 2400, '03 / 06 · 端接扫参交互', '推荐 22 Ω 后工具同步更新原理图串联电阻，并结合 T 分支改线完成联合优化', 120);
 
     // =========================================================================
-    // CHAPTER 4: CASE 4 BLOCKED LOCATE & OPEN PROJECT RECOVERY (19.5 s)
+    // CHAPTER 4: CASE 4 BLOCKED LOCATE & OPEN PROJECT RECOVERY
     // =========================================================================
     console.log('[4/6] Capturing Chapter 4: Case 4 Blocked Locate & Open Project...');
     await cdp.evalJs(`document.querySelector('#eng-sidebar .nav-item[data-id="case4"]').click()`);
     await sleep(950);
-    await snap(cdp, 3800, '04 / 06 · 异常边界与阻塞拦截', 'Case 4 含跨分割与空间受阻走廊：偏斜降至 15.72 ps（超 12 ps 限值 3.72 ps），维持「存在时序超限」', 300);
+    await snap(cdp, 3800, '04 / 06 · 异常边界与阻塞拦截', 'Case 4 含跨分割与空间受阻走廊：偏斜降至 15.72 ps（超 12 ps 限值 3.72 ps），维持「存在时序超限」', 300, {
+      narration: '遇到物理空间实在不够的拥挤走廊怎么办？程序绝不强行发射违例铜皮，也不把超限强行标成通过。'
+    });
 
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
       doc.querySelector('[data-locate-blocked="DQ1"]')?.click();
     })()`);
     await sleep(450);
-    await snap(cdp, 4200, '04 / 06 · 受阻网络直接定位', '点击「定位 DQ1」直接高亮受阻网络并打开诊断抽屉，列出「邻线间距碰撞冲突」与外推 ≥ 35 mil 建议', 250);
+    await snap(cdp, 4200, '04 / 06 · 受阻网络直接定位', '点击「定位 DQ1」直接高亮受阻网络并打开诊断抽屉，列出「邻线间距碰撞冲突」与外推 ≥ 35 mil 建议', 250, {
+      narration: '点一下定位按钮，直接高亮受阻网络 DQ1，并给出需要外推的具体空间建议。'
+    });
 
     await cdp.evalJs(`(() => {
       const doc = document.getElementById('report-frame').contentDocument;
@@ -1063,7 +1277,9 @@ async function main() {
       inp.dispatchEvent(new Event('change'));
     })()`);
     await sleep(300);
-    await snap(cdp, 3800, '04 / 06 · 打开工程输入校验', '单文件上传 .eprj3 清单时直接拦截并提示粘贴完整目录或选择 .epcb2，保留当前报告状态', 200);
+    await snap(cdp, 3800, '04 / 06 · 打开工程输入校验', '单文件上传 .eprj3 清单时直接拦截并提示粘贴完整目录或选择 .epcb2，保留当前报告状态', 200, {
+      narration: '工作台也支持现场只读分析你自己的本地工程，传错清单文件时会中文提示纠错。'
+    });
 
     await cdp.evalJs(`(() => {
       const pInp = document.getElementById('inp-proj-path');
@@ -1075,15 +1291,16 @@ async function main() {
 
     await cdp.evalJs(`document.getElementById('btn-run-open').click()`);
     await sleep(1200);
-    chapterMarks.openResult = currentSec() + 1.5;
-    await snap(cdp, 3800, '04 / 06 · 现场只读分析结果', '读入 11 条网络，发现 49.26 ps 跨层时差', 200);
+    markIndices.openResult = timeline.length;
+    await snap(cdp, 3800, '04 / 06 · 现场只读分析结果', '读入 11 条网络，发现 49.26 ps 跨层时差', 200, {
+      narration: '粘贴目录立刻读出全部 11 条网络和 49.26 皮秒跨层时差，不会改写原工程任何字节。'
+    });
 
     // =========================================================================
-    // CHAPTER 5A: CASE 3 NATIVE VERIFY RESULT REPLAY (8.5 s)
+    // CHAPTER 5A: CASE 3 NATIVE VERIFY RESULT REPLAY
     // =========================================================================
     if (liveClip) {
       console.log('[5/6] Capturing Chapter 5A: Case 3 Native Verification Result Replay...');
-      chapterMarks.liveEdaClip = currentSec() + 7.5;
       const clipHtml = buildLiveCliClipHtml(liveClip);
       clipSrv = http.createServer((req, res) => {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1096,6 +1313,9 @@ async function main() {
       const igCount = liveClip.parsed?.integrityGuard?.protectedPrimitiveCount ?? 54;
       const clipOk = hv?.status === 'PASS' && hv?.ok === true && hv?.drcState === 'passed' && hv?.drcCount === 0;
       const stepDurations = [750, 750, 850, 850, 850, 950, 950, 1200, 1800];
+      const clipNarr = clipOk
+        ? `下面根据本次命令行实测输出，回放单工程调优与嘉立创 EDA 原生复验：输出独立新副本，54 项未改图元校验一致，原生重开铺铜重建 2/2，DRC 与飞线均为 0。`
+        : `下面根据本次命令行实测输出回放：独立副本与格式校验通过，当前未连接嘉立创 EDA 桌面桥接，原生复验如实回报离线状态，绝不伪造绿灯。`;
       for (let s = 1; s <= 9; s++) {
         await cdp.evalJs(`window.setStep(${s})`);
         await sleep(80);
@@ -1105,14 +1325,22 @@ async function main() {
             : clipOk
               ? `根据本次 CLI 输出整理：原生重开铺铜 ${hv.rebuiltPouredCount}/${hv.pourCount}，DRC = 0，飞线 = 0`
               : `根据本次 CLI 输出整理：当前环境原生复验返回 ${hv?.status || 'NOT_RUN'}（桥接未连接，不标绿）`;
-        await snap(cdp, stepDurations[s - 1], '05 / 06 · 原生复验结果回放', sub, s === 1 ? 300 : 0);
+        const idx = await snap(
+          cdp,
+          stepDurations[s - 1],
+          '05 / 06 · 原生复验结果回放',
+          sub,
+          s === 1 ? 300 : 0,
+          s === 1 ? { narration: clipNarr, spanFrames: 9 } : {}
+        );
+        if (s === 9) markIndices.liveEdaClip = idx;
       }
       await new Promise((resolve) => clipSrv.close(resolve));
       clipSrv = null;
     }
 
     // =========================================================================
-    // CHAPTER 5B: EXTERNAL BOARD & VERIFICATION CENTER (18.5 s)
+    // CHAPTER 5B: EXTERNAL BOARD & VERIFICATION CENTER
     // =========================================================================
     console.log('[5/6] Capturing Chapter 5B: External Board & Verification Center...');
     await cdp.goto(baseUrl, 700);
@@ -1120,11 +1348,13 @@ async function main() {
     await sleep(700);
     await cdp.evalJs(`document.querySelector('#eng-sidebar .nav-item[data-id="butterstick"]').click()`);
     await sleep(1000);
-    await snap(cdp, 4000, '05 / 06 · 外部开源设计分析', '外部开源 8 层 DDR3L 工程 ButterStick（19,487 走线）：提取 55 条 DDR 网络，模型未发现断路（尚无第三方板零 DRC 结论）', 300);
+    await snap(cdp, 4000, '05 / 06 · 外部开源设计分析', '外部开源 8 层 DDR3L 工程 ButterStick（19,487 走线）：提取 55 条 DDR 网络，模型未发现断路（尚无第三方板零 DRC 结论）', 300, {
+      narration: '除了四套原生基准板，工具还在三块真实开源 DDR 硬件板上做过只读核验，包括这块 8 层双颗粒的 ButterStick。'
+    });
 
     await cdp.evalJs(`document.querySelector('[data-pillar="verify"]').click()`);
     await sleep(800);
-    chapterMarks.verifyCenter = currentSec() + 2;
+    markIndices.verifyCenter = timeline.length;
     const fmtLbl = liveStatus.formatSummary?.label || '未检查';
     const natLbl = liveStatus.nativeSummary?.label || '待执行';
     await snap(
@@ -1132,7 +1362,10 @@ async function main() {
       4600,
       '05 / 06 · 三维度验证中心',
       `验证中心实时读取同批次记录：格式检查 ${fmtLbl}，嘉立创 EDA 原生复验 ${natLbl}`,
-      300
+      300,
+      {
+        narration: '验证中心把时序计算、格式检查和嘉立创 EDA 原生复验拆成三列独立判定，缺项或记录冲突都会自动拦截。'
+      }
     );
 
     if (ngData) {
@@ -1148,7 +1381,10 @@ async function main() {
         5200,
         '05 / 06 · 飞行时间与阶跃 t50 口径对照',
         `49.26 ps 为飞行时间差；阶跃 t50 可比结果是 ABCD ${trap.ddrTuneProDeltaT50Ps} ps 与 ngspice 无损线模型 ${trap.ngspiceLosslessDeltaT50Ps} ps，差 ${trapDiff} ps`,
-        200
+        200,
+        {
+          narration: `为了验证物理求解器本身靠不靠谱，我们接入了独立的 ngspice 瞬态仿真器。同口径对比跨层陷阱，两者结果只差 ${trapDiff} 皮秒。`
+        }
       );
 
       const swB = ngData.terminationSweepTierB;
@@ -1236,12 +1472,14 @@ async function main() {
       text: `边界与限制：Case 4 维持 ${c4StateTxt}；解析线性模型未含 IBIS / 3D 全波 EM，第三方板尚无零 DRC 结论`
     };
 
-    chapterMarks.summaryCard = currentSec() + 3;
+    markIndices.summaryCard = timeline.length;
     timeline.push({
       durationMs: 7000,
       fadeMs: 350,
       chapter: '06 / 06 · 测试与交叉验证结果',
       subtitle: '',
+      narration:
+        '最后汇总当前批次实测结果：所有测试计数、原生复验和交叉仿真档案均独立标注日期，缺工具环境绝不伪造通过。',
       card: {
         badge: `本机验证记录（测试与原生摘要 ${envDate} · Node.js ${process.version}）`,
         title: '测试与交叉验证结果',
@@ -1253,32 +1491,98 @@ async function main() {
       }
     });
 
-    chapterMarks.reproCard = currentSec() + 3;
+    markIndices.reproCard = timeline.length;
     timeline.push({
       durationMs: 7500,
       fadeMs: 350,
-      chapter: '06 / 06 · 快速开始与单工程调优',
+      chapter: '06 / 06 · 一键离线体验与开源复现',
       subtitle: '',
+      narration:
+        '整个项目零第三方依赖、MIT 协议开源，无需配置 API Key 或启动 EDA。克隆源码后只需一行命令 node tools/demo.mjs，即可在本地复现全部交互演示。',
       card: {
         badge: '#嘉立创EDA AI生态热身赛 · MIT License',
-        title: '快速开始与单工程调优',
+        title: '一行命令体验，全部离线可复现',
         titleSize: 46,
-        subtitle: '基础 CLI 与工作台仅需 Node.js ≥ 20（零第三方 npm 包），详见 README.md',
+        subtitle: '基础 CLI、MCP 与工作台仅需 Node.js ≥ 20（零第三方 npm 包），详见 README.md',
         codeBox: true,
         lines: [
-          { accent: true, mono: true, text: '1. node bin/ddr-tunepro.mjs doctor ; npm run test:all' },
-          { accent: true, mono: true, text: '2. npm run benchmarks:run ; npm run external:reports ; npm run workbench' },
-          { accent: true, mono: true, text: '3. node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./output/case3-review' },
-          { accent: false, mono: false, text: '可选原生复验（需连接嘉立创 EDA）：加 --verify 或 --strict-verify；详见 README.md' }
+          { accent: true, mono: true, text: '1. node tools/demo.mjs          # 一键生成 7 份离线报告并打开交互工作台' },
+          { accent: true, mono: true, text: '2. node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./output/case3-review' },
+          { accent: true, mono: true, text: '3. npm run test:all ; node tools/model-benchmark.mjs --mock' },
+          { accent: false, mono: false, text: '可选原生复验（连接嘉立创 EDA）：加 --verify 或 --strict-verify；支持 MCP 直连任意 AI 模型' }
         ],
         footer: '工作台默认只读分析，单工程 tune 命令输出到独立新目录，保留原工程不变'
       }
     });
 
-    console.log(`[Encoder] Captured ${frames.length} frames, total storyboard = ${currentSec()} s. Encoding MP4...`);
+    // Optional WinRT Narration Synthesis + Exact Audio/Video Duration Sync + SRT Export
+    let audioBuffers = [];
+    let ttsVoiceUsed = null;
+    if (opts.narrate) {
+      const cueEntries = [];
+      for (let i = 0; i < timeline.length; i++) {
+        if (timeline[i].narration) cueEntries.push({ timelineIdx: i, text: timeline[i].narration });
+      }
+      console.log(`[Audio] Synthesizing ${cueEntries.length} Chinese narration clips via WinRT (${opts.voice})...`);
+      const synth = synthesizeNarrationClips(
+        cueEntries.map((c) => c.text),
+        opts.voice
+      );
+      ttsVoiceUsed = synth.voice;
+      audioBuffers = synth.clips.map((c) => c.buf);
+
+      const srtCues = [];
+      for (let k = 0; k < cueEntries.length; k++) {
+        const { timelineIdx, text } = cueEntries[k];
+        const item = timeline[timelineIdx];
+        const clipMs = Math.ceil(synth.clips[k].durationSec * 1000);
+        item.audioIdx = k;
+        const span = Math.max(1, item.spanFrames || 1);
+        let spanTotalMs = 0;
+        for (let s = 0; s < span && timelineIdx + s < timeline.length; s++) {
+          spanTotalMs += timeline[timelineIdx + s].durationMs;
+        }
+        const neededMs = clipMs + 500;
+        if (neededMs > spanTotalMs) {
+          const extraMs = neededMs - spanTotalMs;
+          if (span === 1) {
+            item.durationMs += extraMs;
+          } else {
+            const perFrame = Math.ceil(extraMs / span);
+            for (let s = 0; s < span && timelineIdx + s < timeline.length; s++) {
+              timeline[timelineIdx + s].durationMs += perFrame;
+            }
+          }
+        }
+        // Compute exact start time after previous adjustments
+        let startMs = 0;
+        for (let j = 0; j < timelineIdx; j++) startMs += timeline[j].durationMs;
+        srtCues.push({ startMs: startMs + 40, endMs: startMs + 40 + clipMs, text });
+      }
+      if (opts.srtOut) {
+        writeSrtFile(opts.srtOut, srtCues);
+        console.log(`[Audio] Exported synchronized subtitles: ${opts.srtOut}`);
+      }
+    }
+
+    // Compute exact chapterMarks AFTER audio duration sync
+    const chapterMarks = {};
+    for (const [label, idx] of Object.entries(markIndices)) {
+      let msBefore = 0;
+      for (let j = 0; j < idx; j++) msBefore += timeline[j].durationMs;
+      const holdOffset = Math.min(2000, Math.floor((timeline[idx]?.durationMs || 2000) * 0.45));
+      chapterMarks[label] = +((msBefore + holdOffset) / 1000).toFixed(2);
+    }
+    const totalStoryboardSec = +(timeline.reduce((s, x) => s + x.durationMs, 0) / 1000).toFixed(2);
+    console.log(
+      `[Encoder] Captured ${frames.length} frames, ${audioBuffers.length} audio clips, total storyboard = ${totalStoryboardSec} s. Encoding MP4...`
+    );
 
     let uploadedBytes = 0;
-    const encHtml = buildEncoderPageHtml(timeline, W, H, opts.fps);
+    const encHtml = buildEncoderPageHtml(timeline, W, H, opts.fps, {
+      hasAudio: audioBuffers.length > 0,
+      audioCount: audioBuffers.length
+    });
     recSrv = http.createServer((req, res) => {
       if (req.url === '/encoder') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1294,6 +1598,18 @@ async function main() {
           return;
         }
         res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'max-age=3600' });
+        res.end(buf);
+        return;
+      }
+      const ma = req.url?.match(/^\/audio\/(\d+)\.wav$/);
+      if (ma) {
+        const buf = audioBuffers[Number(ma[1])];
+        if (!buf) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'audio/wav', 'Cache-Control': 'max-age=3600' });
         res.end(buf);
         return;
       }
@@ -1329,13 +1645,29 @@ async function main() {
     await cdp.goto(`http://127.0.0.1:${recPort}/encoder`, 500);
     const encRes = await cdp.evalJs(`window.runEncode()`);
     const detectedCodec = detectMp4VideoCodec(opts.outPath);
+    const detectedAudioCodec = detectMp4AudioCodec(opts.outPath);
 
     // Decode check + preview frame capture across opening, chapters, live clip, and BOTH ending cards
     const verifySrv = http.createServer((req, res) => {
       if (req.url === '/v.mp4') {
         const stat = fs.statSync(opts.outPath);
-        res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': stat.size, 'Accept-Ranges': 'bytes' });
-        fs.createReadStream(opts.outPath).pipe(res);
+        const total = stat.size;
+        const range = req.headers.range;
+        if (range) {
+          const m = range.match(/bytes=(\d*)-(\d*)/);
+          const start = m && m[1] ? Number(m[1]) : 0;
+          const end = m && m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
+          res.writeHead(206, {
+            'Content-Type': 'video/mp4',
+            'Content-Range': `bytes ${start}-${end}/${total}`,
+            'Content-Length': end - start + 1,
+            'Accept-Ranges': 'bytes'
+          });
+          fs.createReadStream(opts.outPath, { start, end }).pipe(res);
+        } else {
+          res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': total, 'Accept-Ranges': 'bytes' });
+          fs.createReadStream(opts.outPath).pipe(res);
+        }
       } else {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end('<!doctype html><body style="margin:0;background:#000"><video id="v" muted src="/v.mp4" preload="auto" style="width:1600px;height:900px;display:block"></video></body>');
@@ -1383,6 +1715,10 @@ async function main() {
           outPath: opts.outPath,
           fileSizeMB: +(fs.statSync(opts.outPath).size / (1024 * 1024)).toFixed(2),
           detectedCodec,
+          detectedAudioCodec,
+          narrated: Boolean(opts.narrate),
+          ttsVoice: ttsVoiceUsed,
+          srtPath: opts.srtOut,
           capturedFrames: frames.length,
           encodeResult: encRes,
           videoDecodeCheck: meta,

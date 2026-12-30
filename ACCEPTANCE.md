@@ -1,9 +1,10 @@
 # DDR-TunePro (`v1.2.1`) 立项目标逐项验收与状态核查表（ACCEPTANCE MATRIX）
 
-> 最近一次全量自动化、浏览器与实机 EDA 复验时间：`2026-12-29` · 运行环境：Windows + `Node.js v26.14.0` + `Chrome 159` + `JLCEDA Pro 4.1.128.eafc08c8` + `ngspice-47`  
-> 自动化回归测试：干净克隆默认环境（未配置 `NGSPICE_PATH`）为 **`40 / 41` 通过、`0` 失败、`1` 跳过**（跳过 `ngspice` 独立瞬态交叉验证，预置交叉仿真存档 `docs/validation/ngspice-crosscheck.json` 生成日期 `2026-12-27`）；指定 `NGSPICE_PATH` 后为 **`41 / 41` 通过、`0` 失败、`0` 跳过**。  
+> 最近一次全量自动化、浏览器与实机 EDA 复验时间：`2026-12-30` · 运行环境：Windows + `Node.js v26.14.0` + `Chrome 159` + `JLCEDA Pro 4.1.128.eafc08c8` + `ngspice-47`  
+> 自动化回归测试：干净克隆默认环境（未配置 `NGSPICE_PATH`）为 **`43 / 44` 通过、`0` 失败、`1` 跳过**（跳过 `ngspice` 独立瞬态交叉验证，预置交叉仿真存档 `docs/validation/ngspice-crosscheck.json` 生成日期 `2026-12-27`）；指定 `NGSPICE_PATH` 后（含 GitHub Actions Ubuntu `ngspice` 任务）为 **`44 / 44` 通过、`0` 失败、`0` 跳过**。  
 > 真实 Chrome 浏览器端到端与 15 组异常探针校验：**`48 / 48` 断言通过（`0` 页面报错、`0` 控制台报错、`0` HTTP 错误）**，另经 `--self-test-fail` 反向破坏测试确认非零退出。  
 > 4 套内置基准工程实机 `JLCEDA Pro` 无头重开：**`4 / 4 PASS`（`drcState=passed`、`DRC=0`、`飞线=0`、铺铜全重建 `2/2`~`3/3`；Case 4 维持 `timingAfter=FAIL`）**。  
+> 跨平台持续集成与多模型 MCP 协议校验：`.github/workflows/ci.yml` 覆盖 Windows/Ubuntu × Node 20/22/24 及 Ubuntu 实时 `ngspice`；`tools/demo.mjs` 提供一行命令离线演示；`tools/model-benchmark.mjs` 通过 4 题离线 MCP 协议与反幻觉门禁校验（云端模型实测待配置 API Key）。  
 > 说明：本表仅列出本地实测结果与未闭环项，不替代官方评审认定完成度或奖项。
 
 ---
@@ -21,8 +22,8 @@
 
 ## 二、正式提交前尚未闭环项（如实列示）
 
-1. **公开发布 GitHub 仓库与持续迭代记录**：本地仓库保留初始归档及本次真实修复提交，待本人确认后推送公开并在 `README.md` 保留 `#嘉立创EDA AI生态热身赛`。
-2. **演示视频公开上传与链接补填**：已完成 1600×900 H.264 MP4 本地重录（基于真实工作台操作的分段演示，无音轨），待本人审看后上传并回填公开链接。
+1. **演示视频公开上传与链接补填**：已完成 1600×900 H.264 + AAC 有声版 MP4 及同步 `.srt` 字幕本地生成，待本人审看后上传至 B 站 / 抖音并回填公开链接至 `README.md` 与赛事提交页。
+2. **云端商业模型实时 API 同题对比**：`tools/model-benchmark.mjs` 与 4 题评测集已完成本地模拟协议与反幻觉拦截验证，待配置 DeepSeek / 通义千问 / Kimi 个人 API Key 后运行云端同题实测并归档真实 Token 与耗时证据。
 3. **真人同条件人工基线计时实测**：[MANUAL_BASELINE.md](./docs/MANUAL_BASELINE.md) 中人工耗时仍为工序估算，实测前不宣传具体加速倍数。
 4. **第三方社区试用反馈与外部板原生 0-DRC 验证**：尚待外部工程师试用反馈；3 块外部开源板目前完成格式修复/只读分析与零新增局部试调，尚无第三方板 0-DRC 原生 PASS 或实物示波器测量结论。
 5. **原生 `.eext` 桌面扩展封装（可选项，暂缓）**：按计划暂缓开发。

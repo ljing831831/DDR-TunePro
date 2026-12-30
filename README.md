@@ -1,9 +1,11 @@
 # DDR-TunePro (`v1.2.1`)
 
-> **#嘉立创EDA AI生态热身赛**  
+[![DDR-TunePro CI](https://github.com/ljing831831/DDR-TunePro/actions/workflows/ci.yml/badge.svg)](https://github.com/ljing831831/DDR-TunePro/actions/workflows/ci.yml)
+
+> **#嘉立创EDA AI生态热身赛** · [目标验收表](./ACCEPTANCE.md) · [多模型与 MCP 说明](./docs/MODEL_COMPAT.md) · [ngspice 交叉验证](./docs/NGSPICE_CROSSCHECK.md) · [MIT 许可](./LICENSE)  
 > **面向嘉立创 EDA 专业版（`.eprj3`）的 DDR / 高速并行总线物理时延预算、拓扑诊断与闭环圆弧等长调优引擎**
 >
-> 参赛赛道：**工具生态赛道**（对应官方参考方向「工具 #2：DDR 布线调优助手」；核心求解与写回引擎完全不依赖大模型即可独立运行，同时提供零依赖 stdio MCP Server 与 Agent Skill 无缝接入任意 AI Agent）
+> 参赛赛道：**工具生态赛道**（对应官方参考方向「工具 #2：DDR 布线调优助手」；核心求解与写回引擎完全不依赖大模型即可独立运行，同时提供零依赖 stdio MCP Server、Agent Skill 与 OpenAI 兼容多模型同题评测脚本）
 
 ---
 
@@ -49,21 +51,25 @@
 
 ---
 
-## 快速开始（零安装依赖 · 干净克隆复现顺序）
+## 一条命令离线看演示（无需 API Key / 无需启动 EDA）
 
-基础前置环境：**Node.js ≥ 20**（离线分析、调优、交互式工作台与单元测试无需安装任何第三方 npm 包）。
+基础前置环境：**Node.js ≥ 20**（零第三方 npm 包，克隆或下载源码后无需 `npm install`）：
 
-Windows PowerShell（Linux/macOS 将 `npm.cmd` 替换为 `npm`）：
+```powershell
+git clone https://github.com/ljing831831/DDR-TunePro.git
+cd DDR-TunePro
+node tools/demo.mjs
+```
+
+执行后自动离线生成全部 4 套内置基准与 3 块外部真实开源 DDR 硬件板分析报告，并自动打开本地交互式工作台（包含「交互演示」「工程分析」「验证中心」与「打开工程」本地只读分析入口；工程分析页顶栏提供「调优命令」弹窗可直接复制单工程调优命令）。如仅在命令行或 CI 中校验而不拉起服务，可执行 `node tools/demo.mjs --check`。
+
+### 完整分步复现命令（Windows PowerShell；Linux/macOS 将 `npm.cmd` 替换为 `npm`）
 
 ```powershell
 node bin/ddr-tunepro.mjs doctor
 npm.cmd run test:all
-npm.cmd run benchmarks:run
-npm.cmd run external:reports
-npm.cmd run workbench
+node tools/demo.mjs --check
 ```
-
-执行完上述 5 步后，浏览器访问 `http://127.0.0.1:18765` 即可打开交互式工作台（含「交互演示」「工程分析」「验证中心」与「打开工程」本地只读分析入口；工程分析页顶栏提供「调优命令」弹窗可直接复制单工程调优命令）。
 
 ### 单工程调优（生成修改后的 PCB 工程副本）
 
@@ -77,9 +83,9 @@ node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./outp
 - **附带原生复验**：如需同时在本地嘉立创 EDA 专业版重开并执行铺铜/DRC 复验，请先连接桌面端桥接，输出到另一个新目录并加 `--verify`（如 `--out ./output/case3-review-verified --verify`）；在自动化脚本中可加 `--strict-verify`，未获原生 `PASS` 时以退出码 `2` 退出。
 
 > **测试结果与环境口径说明**：
-> - **默认干净克隆环境（未在 `PATH` 或 `NGSPICE_PATH` 配置 `ngspice`）**：`npm run test:all` 实测 **`40` 通过、`0` 失败、`1` 跳过**（跳过的 1 项为 `ngspice` 实时瞬态交叉验证；仓库内预置的交叉仿真存档 `docs/validation/ngspice-crosscheck.json` 生成日期为 **`2026-12-27`**，不捆绑任何本机私有路径）。
-> - **配置本机 `NGSPICE_PATH` 后**：`npm run test:all` 实测 **`41` 通过、`0` 失败、`0` 跳过**。
-> - **普通 `npm run benchmarks:run` 不会执行嘉立创 EDA 原生重开**（仅执行 `lceda-pro format validate` 若检测到 CLI），此时工作台原生复验列会如实显示「待执行」；如需执行原生重开签核，请见下方可选验证。
+> - **默认干净克隆环境（未在 `PATH` 或 `NGSPICE_PATH` 配置 `ngspice`）**：`npm run test:all` 实测 **`43` 通过、`0` 失败、`1` 跳过**（跳过的 1 项为 `ngspice` 实时瞬态交叉验证；仓库内预置的交叉仿真存档 `docs/validation/ngspice-crosscheck.json` 生成日期为 **`2026-12-27`**，不捆绑任何本机私有路径）。
+> - **配置本机 `NGSPICE_PATH` 后（及 GitHub Actions Ubuntu `ngspice` 任务）**：`npm run test:all` 实测 **`44` 通过、`0` 失败、`0` 跳过**。
+> - **普通 `npm run benchmarks:run` / `node tools/demo.mjs` 不会执行嘉立创 EDA 原生重开**（仅执行 `lceda-pro format validate` 若检测到 CLI），此时工作台原生复验列会如实显示「待执行」；如需执行原生重开签核，请见下方可选验证。
 
 ---
 
@@ -103,12 +109,18 @@ node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./outp
    node scripts/browser-e2e-verify.mjs --self-test-fail
    ```
 
-3. **录制 1600×900 演示视频（需 Node.js ≥ 22 + 本机 Chrome/Edge + 全部 7 份报告）**：
+3. **录制 1600×900 演示视频（需 Node.js ≥ 22 + 本机 Chrome/Edge + 全部 7 份报告；Windows 加 `--narrate` 自动合成 WinRT 中文语音与同步 `.srt` 字幕）**：
    ```powershell
-   # 传入测试日志，脚本自动检测实际 MP4 编码盒（Chrome 159 实测为 H.264 / avc1.640028，无音轨）
-   node scripts/record-demo-video.mjs --out ./output/DDR-TunePro_demo_1600x900.mp4 --test-log ./test.log
+   # 传入测试日志，自动检测实际 MP4 视频/音频编码盒（Chrome 159 有声版实测为 H.264 / avc1 + AAC / mp4a）
+   node scripts/record-demo-video.mjs --out ./output/DDR-TunePro_demo_1600x900.mp4 --test-log ./test.log --narrate --srt-out ./output/DDR-TunePro_demo.srt
    ```
    > 视频为「基于真实工作台操作的分段演示（含 Case 3 原生复验结果回放）」；所有测试计数、原生复验状态与 SPICE 指标均动态读取自传入的 `--test-log`、`benchmark-summary.json` 与 `ngspice-crosscheck.json` 并分别标注日期，缺证据或桥接离线时标注「未验证 / 跳过 / 环境不可用」；加 `--require-native-pass` 可在原生非 4/4 通过时直接中止录制。
+
+4. **多模型 MCP 同题评测与反幻觉验证（支持 DeepSeek / 通义千问 / Kimi / Ollama 及离线模拟）**：
+   ```powershell
+   node tools/model-benchmark.mjs --mock
+   # 云端模型通过环境变量注入 API Key，详见 docs/MODEL_COMPAT.md
+   ```
 
 4. **独立 `ngspice-47` 瞬态交叉仿真（需设置 `NGSPICE_PATH` 或 `PATH` 中存在 `ngspice_con`）**：
    ```powershell
@@ -155,9 +167,9 @@ node bin/ddr-tunepro.mjs tune examples/case3_lpddr4_crosslayer_trap --out ./outp
 
 ---
 
-## AI Agent 生态接入（MCP Server + Agent Skill）
+## AI Agent 生态接入（MCP Server + Agent Skill + 多模型同题评测）
 
-内置零依赖 JSON-RPC 2.0 **stdio MCP Server** 与标准 **Agent Skill**（`skill/SKILL.md`），已通过 4 项工具端到端自动化测试（`test/mcp.test.mjs`）：
+内置零依赖 JSON-RPC 2.0 **stdio MCP Server**、标准 **Agent Skill**（`skill/SKILL.md`）与 **OpenAI 兼容多模型同题评测脚本**（`tools/model-benchmark.mjs`），已通过 4 项工具端到端测试（`test/mcp.test.mjs`）及 4 题标准 MCP 工具链与反幻觉拦截测试（`test/model-benchmark.test.mjs`，完整接入与云端 API 实测命令见 [`docs/MODEL_COMPAT.md`](./docs/MODEL_COMPAT.md)）：
 
 ```json
 {
